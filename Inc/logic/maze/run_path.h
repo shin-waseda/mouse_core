@@ -241,6 +241,25 @@ bool RunList_EstimateTime(const RunList *list, const RunProfile *prof,
 bool RunList_EstimateTimeEnds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
                               float *total, float *times, uint16_t *bad_index);
 
+// RunList_EstimateTimeEnds の、旋回の速さを指令ごとに決められるもの。
+// v_turn[i] は指令 i が旋回のときのその旋回の速さ[mm/s](RUN_LIST_MAX 個。旋回でない指令の欄は見ない)。
+// v_turn が NULL なら種類ごとの prof->v_turn を使う(RunList_EstimateTimeEnds と同じ)。
+// RunList_OptimizeTurnSpeeds で決めた速さで走る時間を数えるのに使う。
+bool RunList_EstimateTimeSpeeds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
+                                const float *v_turn, float *total, float *times, uint16_t *bad_index);
+
+// 指令の列の旋回の速さを、走行時間が最短になるように決めて v_turn(RUN_LIST_MAX 個)へ書く。
+// 各旋回の速さの上限は prof->v_turn[種類]で、前後の加減速が入りきる範囲で一番速くする。
+// (時間はどの旋回の速さについても単調に減るので、実現可能な範囲での成分ごと最大が最短。
+//  それは「前向きに加速の上限を伝える → 後ろ向きに減速の上限を伝える」の2回で厳密に求まる。)
+// 旋回でない指令の欄には0を書く。超信地旋回は速さ0のまま。
+// 加減速が入りきらず速さが0まで落ちる旋回があればfalse(v_turnは書く)。
+//
+// 同じ種類の旋回でも場所によって速さを変えられるので、「速い旋回のままでは加減速が入りきらない」
+// 所を遅くして走れるようにしたり、時間を縮めたりできる(TimeDijkstra がこれで経路の速さを決める)。
+bool RunList_OptimizeTurnSpeeds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
+                                float *v_turn);
+
 // 区画の経路(Dijkstra_BuildRoute の結果。スタートの中心から、スタートの向きで出発)を
 // 最短走行の指令へ置き換えてoutへ書く。最後は必ずRUN_STOP(ゴールの区画の中心で止まる)。
 // use_largeがtrueなら、前から順に LARGE180 → LARGE90 の形を探して置き換える。

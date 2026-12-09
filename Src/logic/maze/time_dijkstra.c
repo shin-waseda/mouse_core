@@ -3,26 +3,43 @@
 #include <stddef.h>
 
 #define HALVES_MAX TIME_HALVES_MAX
-// 速度の添字。0 .. TIME_CLASS_COUNT-1 が旋回の種類、SPEED_STOP が静止(スタート・ゴール)。
-#define SPEED_STOP  TIME_CLASS_COUNT
+#define LEVELS     TIME_SPEED_LEVELS
+// 速度の添字。0 .. TIME_VAR_COUNT-1 が旋回の変種、SPEED_STOP が静止(スタート・ゴール)。
+#define SPEED_STOP  TIME_VAR_COUNT
 #define SPEED_COUNT TIME_SPEED_COUNT
 
-#define HEAP_NONE 0xFFFFu
+#define HEAP_NONE TIME_HEAP_NONE
 #define DIAG_MM   (SECTION_MM / 1.41421356f) // 斜めの1区間
 
-_Static_assert(TIME_NODE_COUNT < HEAP_NONE, "node index must fit in uint16_t");
+_Static_assert(TIME_NODE_COUNT < HEAP_NONE, "node index must fit in TimeNodeIndex");
+_Static_assert(TIME_VAR_COUNT < TIME_NEXT_STOP, "variant index must fit in uint8_t");
+_Static_assert(LEVELS >= 1, "TIME_SPEED_LEVELS must be 1 or more");
+_Static_assert(TIME_CLASS_ORTH_N == TIME_CLASS_ORTH_COUNT, "TIME_CLASS_ORTH_N must match the enum");
+_Static_assert(TIME_CLASS_DIAG_N == TIME_CLASS_DIAG_COUNT, "TIME_CLASS_DIAG_N must match the enum");
+
+// 変種 = 旋回の種類 × 段数 + 段。段 LEVELS-1 が本来の速さ
+#define VAR(k, l) ((k) * LEVELS + (l))
+
+static int VarClass(int var) { return var / LEVELS; }
+static int VarLevel(int var) { return var % LEVELS; }
+
+// 段 l の速さの倍率
+static float LevelFactor(int l) {
+    if (LEVELS <= 1) return 1.0f;
+    return TIME_SPEED_LEVEL_LO + (1.0f - TIME_SPEED_LEVEL_LO) * (float)l / (float)(LEVELS - 1);
+}
 
 // ---- 優先度付きキュー(時間をキーにした二分ヒープ) ----
 
-static void Heap_Place(TimeSolver *s, uint16_t i, uint16_t node) {
+static void Heap_Place(TimeSolver *s, TimeNodeIndex i, TimeNodeIndex node) {
     s->heap[i] = node;
     s->heap_pos[node] = i;
 }
 
-static void Heap_Up(TimeSolver *s, uint16_t i) {
-    uint16_t node = s->heap[i];
+static void Heap_Up(TimeSolver *s, TimeNodeIndex i) {
+    TimeNodeIndex node = s->heap[i];
     while (i > 0) {
-        uint16_t parent = (uint16_t)((i - 1u) / 2u);
+        TimeNodeIndex parent = (TimeNodeIndex)((i - 1u) / 2u);
         if (s->time_us[s->heap[parent]] <= s->time_us[node]) break;
         Heap_Place(s, i, s->heap[parent]);
         i = parent;
@@ -30,10 +47,10 @@ static void Heap_Up(TimeSolver *s, uint16_t i) {
     Heap_Place(s, i, node);
 }
 
-static void Heap_Down(TimeSolver *s, uint16_t i) {
-    uint16_t node = s->heap[i];
+static void Heap_Down(TimeSolver *s, TimeNodeIndex i) {
+    TimeNodeIndex node = s->heap[i];
     for (;;) {
-        uint16_t child = (uint16_t)(2u * i + 1u);
+        TimeNodeIndex child = (TimeNodeIndex)(2u * i + 1u);
         if (child >= s->heap_size) break;
         if (child + 1u < s->heap_size && s->time_us[s->heap[child + 1u]] < s->time_us[s->heap[child]]) child++;
         if (s->time_us[node] <= s->time_us[s->heap[child]]) break;
@@ -44,9 +61,9 @@ static void Heap_Down(TimeSolver *s, uint16_t i) {
 }
 
 // 入っていなければ入れ、入っていれば(時間が減ったので)位置を直す
-static void Heap_PushOrDecrease(TimeSolver *s, uint16_t node) {
+static void Heap_PushOrDecrease(TimeSolver *s, TimeNodeIndex node) {
     if (s->heap_pos[node] == HEAP_NONE) {
-        uint16_t i = s->heap_size++;
+        TimeNodeIndex i = s->heap_size++;
         Heap_Place(s, i, node);
         Heap_Up(s, i);
     } else {
@@ -54,8 +71,8 @@ static void Heap_PushOrDecrease(TimeSolver *s, uint16_t node) {
     }
 }
 
-static uint16_t Heap_Pop(TimeSolver *s) {
-    uint16_t top = s->heap[0];
+static TimeNodeIndex Heap_Pop(TimeSolver *s) {
+    TimeNodeIndex top = s->heap[0];
     s->heap_pos[top] = HEAP_NONE;
     s->heap_size--;
     if (s->heap_size > 0) {
@@ -93,29 +110,30 @@ static uint8_t ClassKind(int k) {
     }
 }
 
-static uint16_t Node(RunPos q, int k) {
-    uint16_t base = MazeNode_Index(q.cell, q.dir);
-    if (k < TIME_CLASS_ORTH_COUNT) return (uint16_t)(base * TIME_CLASS_ORTH_COUNT + (uint16_t)k);
-    uint16_t lean = (uint16_t)(base * 2u + ((q.z > 0) ? 0u : 1u));
-    return (uint16_t)(TIME_ORTH_NODE_COUNT + lean * TIME_CLASS_DIAG_COUNT + (uint16_t)(k - TIME_CLASS_ORTH_COUNT));
+static TimeNodeIndex Node(RunPos q, int var) {
+    TimeNodeIndex base = MazeNode_Index(q.cell, q.dir);
+    if (var < TIME_ORTH_VAR_COUNT) return (TimeNodeIndex)(base * TIME_ORTH_VAR_COUNT + (TimeNodeIndex)var);
+    TimeNodeIndex lean = (TimeNodeIndex)(base * 2u + ((q.z > 0) ? 0u : 1u));
+    return (TimeNodeIndex)(TIME_ORTH_NODE_COUNT + lean * TIME_DIAG_VAR_COUNT +
+                           (TimeNodeIndex)(var - TIME_ORTH_VAR_COUNT));
 }
 
-static void NodeDecode(uint16_t u, RunPos *q, int *k) {
+static void NodeDecode(TimeNodeIndex u, RunPos *q, int *var) {
     uint16_t base;
     if (u < TIME_ORTH_NODE_COUNT) {
-        base = (uint16_t)(u / TIME_CLASS_ORTH_COUNT);
-        *k = (int)(u % TIME_CLASS_ORTH_COUNT);
+        base = (uint16_t)(u / TIME_ORTH_VAR_COUNT);
+        *var = (int)(u % TIME_ORTH_VAR_COUNT);
         q->z = 0;
     } else {
-        uint16_t r = (uint16_t)(u - TIME_ORTH_NODE_COUNT);
-        *k = TIME_CLASS_ORTH_COUNT + (int)(r % TIME_CLASS_DIAG_COUNT);
-        r = (uint16_t)(r / TIME_CLASS_DIAG_COUNT);
+        TimeNodeIndex r = (TimeNodeIndex)(u - TIME_ORTH_NODE_COUNT);
+        *var = TIME_ORTH_VAR_COUNT + (int)(r % TIME_DIAG_VAR_COUNT);
+        r = (TimeNodeIndex)(r / TIME_DIAG_VAR_COUNT);
         q->z = (r % 2u == 0u) ? 1 : -1;
         base = (uint16_t)(r / 2u);
     }
     q->cell = MazeNode_Pos(base);
     q->dir = MazeNode_Dir(base);
-    q->kind = ClassKind(*k);
+    q->kind = ClassKind(VarClass(*var));
 }
 
 // 旋回の種類(左右は区別しない)。旋回でなければ −1
@@ -181,12 +199,12 @@ static bool IsGoal(const Ctx *c, MazePos p) {
     return MazePos_InList(p, c->goals, c->goal_count);
 }
 
-static void Relax(Ctx *c, uint16_t v, uint32_t t, uint8_t type, uint8_t halves, uint8_t next_class) {
+static void Relax(Ctx *c, TimeNodeIndex v, uint32_t t, uint8_t type, uint8_t halves, uint8_t next_var) {
     if (t >= c->s->time_us[v]) return;
     c->s->time_us[v] = t;
     c->s->next[v].type = type;
     c->s->next[v].halves = halves;
-    c->s->next[v].next_class = next_class;
+    c->s->next[v].next_var = next_var;
     Heap_PushOrDecrease(c->s, v);
 }
 
@@ -256,10 +274,10 @@ static bool TurnEntry(const Ctx *c, RunPos q, RunType type, RunPos *entry) {
     return false;
 }
 
-// 位置qを出口とする全ての旋回について、その入口のノードへ
-// 「旋回の時間 + tail_us[旋回の速度の種類]」を入れる(TIME_INF の種類は使わない)。
-// halves と next_class は、旋回の後の直進の長さと、その後のノードの種類(TIME_NEXT_STOP 可)。
-static void RelaxTurnsInto(Ctx *c, RunPos q, const uint32_t *tail_us, uint8_t halves, uint8_t next_class) {
+// 位置qを出口とする全ての旋回・全ての速さの段について、その入口のノードへ
+// 「旋回の時間 + tail_us[旋回の変種]」を入れる(TIME_INF の変種は使わない)。
+// halves と next_var は、旋回の後の直進の長さと、その後のノードの変種(TIME_NEXT_STOP 可)。
+static void RelaxTurnsInto(Ctx *c, RunPos q, const uint32_t *tail_us, uint8_t halves, uint8_t next_var) {
     static const RunType kTurns[] = {
         RUN_SMALL90_R, RUN_SMALL90_L, RUN_LARGE90_R, RUN_LARGE90_L, RUN_LARGE180_R, RUN_LARGE180_L,
         // ここから斜め(use_diag のときだけ)
@@ -270,10 +288,17 @@ static void RelaxTurnsInto(Ctx *c, RunPos q, const uint32_t *tail_us, uint8_t ha
     for (unsigned i = 0; i < count; i++) {
         RunType type = kTurns[i];
         int kt = TurnClass(type);
-        if (tail_us[kt] == TIME_INF) continue;
         RunPos e;
-        if (!TurnEntry(c, q, type, &e)) continue;
-        Relax(c, Node(e, kt), c->s->turn_us[type] + tail_us[kt], (uint8_t)type, halves, next_class);
+        bool got = false;
+        for (int l = 0; l < LEVELS; l++) {
+            int var = VAR(kt, l);
+            if (tail_us[var] == TIME_INF) continue;
+            if (!got) { // 入口の位置は段によらないので、使う段があるときに1回だけ求める
+                if (!TurnEntry(c, q, type, &e)) break;
+                got = true;
+            }
+            Relax(c, Node(e, var), c->s->turn_us[type][l] + tail_us[var], (uint8_t)type, halves, next_var);
+        }
     }
 }
 
@@ -283,27 +308,30 @@ static void SeedGoal(Ctx *c, MazePos g, Direction d) {
     RunPos q = { g, d, POS_CENTER, 0 };
     for (uint8_t k = 1; k <= HALVES_MAX; k++) {
         if (!StepBack(c, &q)) break;
-        uint32_t tail[TIME_CLASS_COUNT];
-        for (int kt = 0; kt < TIME_CLASS_COUNT; kt++) tail[kt] = c->s->straight_us[k][kt][SPEED_STOP];
+        uint32_t tail[TIME_VAR_COUNT];
+        for (int var = 0; var < TIME_VAR_COUNT; var++) tail[var] = c->s->straight_us[k][var][SPEED_STOP];
         RelaxTurnsInto(c, q, tail, k, TIME_NEXT_STOP);
     }
 }
 
 // uに入ってくる辺(旋回 + 0個以上の直進。斜めの点なら斜めの直進)をたどる
-static void RelaxPreds(Ctx *c, uint16_t u, RunPos q, int k) {
+static void RelaxPreds(Ctx *c, TimeNodeIndex u, RunPos q, int var_u) {
     uint32_t t_u = c->s->time_us[u];
     bool diag = (q.kind == POS_DIAG);
     for (uint8_t h = 0; h <= HALVES_MAX; h++) {
         if (h > 0 && !(diag ? StepBackDiag(c, &q) : StepBack(c, &q))) break;
-        uint32_t tail[TIME_CLASS_COUNT];
-        for (int kt = 0; kt < TIME_CLASS_COUNT; kt++) {
+        uint32_t tail[TIME_VAR_COUNT];
+        for (int var = 0; var < TIME_VAR_COUNT; var++) {
             // h = 0 は旋回どうしが直接つながる場合(前後のオフセットの中で速度を変える)
-            uint32_t st = diag ? c->s->diag_us[h][kt][k] : c->s->straight_us[h][kt][k];
-            tail[kt] = (st == TIME_INF) ? TIME_INF : t_u + st;
+            uint32_t st = diag ? c->s->diag_us[h][var][var_u] : c->s->straight_us[h][var][var_u];
+            tail[var] = (st == TIME_INF) ? TIME_INF : t_u + st;
         }
-        RelaxTurnsInto(c, q, tail, h, (uint8_t)k);
+        RelaxTurnsInto(c, q, tail, h, (uint8_t)var_u);
     }
 }
+
+// 計算の結果から指令の列と旋回の速さを作り、速さを連続で決め直す(下で定義)
+static void FinishRun(TimeSolver *s, const RunProfile *prof);
 
 void TimeDijkstra_Compute(TimeSolver *s, const WallMap *map, WallView view, const RunProfile *prof,
                           const MazePos *goals, uint8_t goal_count,
@@ -321,10 +349,14 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
     // 速度と、直進の時間の表(直進は半区画、斜めは斜めの1区間ごと)
     float speed[SPEED_COUNT], off_post[SPEED_COUNT], off_pre[SPEED_COUNT];
     for (int k = 0; k < TIME_CLASS_COUNT; k++) {
-        // 速度の種類ごとの旋回のオフセット(直進の入りは前の旋回の後オフセット、出は次の旋回の前オフセット)
-        speed[k] = prof->v_turn[kClassType[k]];
-        off_post[k] = prof->turn_post[kClassType[k]];
-        off_pre[k] = prof->turn_pre[kClassType[k]];
+        // 変種ごとの旋回のオフセット(直進の入りは前の旋回の後オフセット、出は次の旋回の前オフセット)。
+        // 段は軌跡を変えずに速さだけ変えるので、オフセットは段によらない
+        for (int l = 0; l < LEVELS; l++) {
+            int var = VAR(k, l);
+            speed[var] = prof->v_turn[kClassType[k]] * LevelFactor(l);
+            off_post[var] = prof->turn_post[kClassType[k]];
+            off_pre[var] = prof->turn_pre[kClassType[k]];
+        }
     }
     speed[SPEED_STOP] = off_post[SPEED_STOP] = off_pre[SPEED_STOP] = 0.0f;
     for (int h = 0; h <= HALVES_MAX; h++) {
@@ -342,15 +374,17 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
         }
     }
     for (int t = 0; t < RUN_TYPE_COUNT; t++) {
-        s->turn_us[t] = SecondsToUs(RunProfile_CurveTime(prof, (RunType)t));
+        // 段 l では同じ軌跡を 1/LevelFactor(l) 倍の時間で走る
+        float base = RunProfile_CurveTime(prof, (RunType)t);
+        for (int l = 0; l < LEVELS; l++) s->turn_us[t][l] = SecondsToUs(base / LevelFactor(l));
     }
 
     // 初期化
-    for (uint16_t i = 0; i < TIME_NODE_COUNT; i++) {
+    for (TimeNodeIndex i = 0; i < TIME_NODE_COUNT; i++) {
         s->time_us[i] = TIME_INF;
         s->next[i].type = 0xFF;
         s->next[i].halves = 0;
-        s->next[i].next_class = 0;
+        s->next[i].next_var = 0;
         s->heap_pos[i] = HEAP_NONE;
     }
     s->heap_size = 0;
@@ -364,11 +398,11 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
 
     // ゴール側から広げる
     while (s->heap_size > 0) {
-        uint16_t u = Heap_Pop(s);
+        TimeNodeIndex u = Heap_Pop(s);
         RunPos q;
-        int k;
-        NodeDecode(u, &q, &k);
-        RelaxPreds(&c, u, q, k);
+        int var;
+        NodeDecode(u, &q, &var);
+        RelaxPreds(&c, u, q, var);
     }
 
     // スタート: 中心から向きheadingへまっすぐ半区画ずつ進み、最初の旋回を始める位置へ
@@ -377,11 +411,12 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
     s->start_heading = heading;
     s->start_time_us = TIME_INF;
     s->start_halves = 0;
-    s->start_class = 0;
+    s->start_var = 0;
     s->start_to_goal = false;
     if (IsGoal(&c, start)) {
         s->start_time_us = 0;
         s->start_to_goal = true;
+        FinishRun(s, prof);
         return;
     }
     RunPos q = { start, heading, POS_CENTER, 0 };
@@ -405,30 +440,35 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
                 break;
             }
         }
-        for (int k = 0; k < TIME_CLASS_ORTH_COUNT; k++) {
-            if (ClassKind(k) != q.kind) continue;
-            uint32_t rest = s->time_us[Node(q, k)];
-            uint32_t t = s->straight_us[h][SPEED_STOP][k];
+        for (int var = 0; var < TIME_ORTH_VAR_COUNT; var++) {
+            if (ClassKind(VarClass(var)) != q.kind) continue;
+            uint32_t rest = s->time_us[Node(q, var)];
+            uint32_t t = s->straight_us[h][SPEED_STOP][var];
             if (rest == TIME_INF || t == TIME_INF) continue;
             if (t + rest < s->start_time_us) {
                 s->start_time_us = t + rest;
                 s->start_halves = h;
-                s->start_class = (uint8_t)k;
+                s->start_var = (uint8_t)var;
                 s->start_to_goal = false;
             }
         }
     }
+    FinishRun(s, prof);
 }
 
 uint32_t TimeDijkstra_StartTime(const TimeSolver *s) {
     return s->start_time_us;
 }
 
+const float *TimeDijkstra_RunSpeeds(const TimeSolver *s) {
+    return s->run_v_turn;
+}
+
 uint32_t TimeDijkstra_NodeTime(const TimeSolver *s, MazePos p, Direction d) {
     uint32_t best = TIME_INF;
     RunPos q = { p, d, POS_EDGE, 0 };
-    for (int k = 0; k < TIME_CLASS_ORTH_COUNT; k++) {
-        uint32_t t = s->time_us[Node(q, k)];
+    for (int var = 0; var < TIME_ORTH_VAR_COUNT; var++) {
+        uint32_t t = s->time_us[Node(q, var)];
         if (t < best) best = t;
     }
     return best;
@@ -452,7 +492,9 @@ static bool StepForward(RunPos *q, uint8_t h) {
     return true;
 }
 
-bool TimeDijkstra_BuildRun(const TimeSolver *s, RunList *out) {
+// 計算の結果をたどって指令の列を out へ、旋回ごとの速さ(段の速さ)を v_turn へ書く。
+// 行けなければfalse。v_turn は RUN_LIST_MAX 個で、0 で埋めてから呼ぶこと。
+static bool BuildRunInto(const TimeSolver *s, const RunProfile *prof, RunList *out, float *v_turn) {
     RunList_Clear(out);
     if (s->start_time_us == TIME_INF) return false;
 
@@ -466,17 +508,19 @@ bool TimeDijkstra_BuildRun(const TimeSolver *s, RunList *out) {
     // 最初の直進の後の位置
     RunPos q = { s->start, s->start_heading, POS_CENTER, 0 };
     if (!StepForward(&q, s->start_halves)) return false;
-    int k = s->start_class;
+    int var = s->start_var;
 
     // ノードの数より多く回ることはない(時間は辺ごとに必ず減る)
-    for (uint16_t guard = 0; guard < TIME_NODE_COUNT; guard++) {
-        TimeNext nx = s->next[Node(q, k)];
+    for (TimeNodeIndex guard = 0; guard < TIME_NODE_COUNT; guard++) {
+        TimeNext nx = s->next[Node(q, var)];
         if (nx.type == 0xFF) return false;
         RunType type = (RunType)nx.type;
 
-        // 旋回
+        // 旋回(直進と違ってまとめられないので、入れた所がそのまま指令の番号になる)
         RunCommand turn = { nx.type, 0 };
         if (!RunList_Push(out, turn)) return false;
+        v_turn[out->count - 1] = prof->v_turn[type] * LevelFactor(VarLevel(var));
+
         bool large = RunType_IsLarge(type);
         Direction moves[RUN_TURN_MOVES_MAX];
         uint8_t n = RunType_TurnMoves(type, q.dir, moves);
@@ -493,9 +537,39 @@ bool TimeDijkstra_BuildRun(const TimeSolver *s, RunList *out) {
             RunCommand straight = { (uint8_t)((q.kind == POS_DIAG) ? RUN_DIAG : RUN_STRAIGHT), nx.halves };
             if (!RunList_Push(out, straight)) return false;
         }
-        if (nx.next_class == TIME_NEXT_STOP) return RunList_Push(out, stop);
+        if (nx.next_var == TIME_NEXT_STOP) return RunList_Push(out, stop);
         if (!StepForward(&q, nx.halves)) return false;
-        k = nx.next_class;
+        var = nx.next_var;
     }
     return false;
+}
+
+// 指令の列を作り、旋回の速さを段ではなく連続で決め直して、スタートからゴールまでの時間を更新する。
+// 段は経路を選ぶための候補なので、経路が決まった後は刻みなしで最適にできる
+// (RunList_OptimizeTurnSpeeds。時間は必ず段のときと同じか短くなる)。
+// 決め直した速さで走れない・短くならない(丸めで逆になる)ときは、段の速さをそのまま使う。
+static void FinishRun(TimeSolver *s, const RunProfile *prof) {
+    for (uint16_t i = 0; i < RUN_LIST_MAX; i++) s->run_v_turn[i] = 0.0f;
+    s->run_ok = BuildRunInto(s, prof, &s->run, s->run_v_turn);
+    if (!s->run_ok) {
+        s->start_time_us = TIME_INF;
+        return;
+    }
+
+    float opt[RUN_LIST_MAX], total;
+    if (!RunList_OptimizeTurnSpeeds(&s->run, prof, 0.0f, 0.0f, opt)) return;
+    if (!RunList_EstimateTimeSpeeds(&s->run, prof, 0.0f, 0.0f, opt, &total, NULL, NULL)) return;
+    uint32_t t = SecondsToUs(total);
+    if (t >= s->start_time_us) return;
+    for (uint16_t i = 0; i < RUN_LIST_MAX; i++) s->run_v_turn[i] = opt[i];
+    s->start_time_us = t;
+}
+
+bool TimeDijkstra_BuildRun(const TimeSolver *s, RunList *out) {
+    if (!s->run_ok) {
+        RunList_Clear(out);
+        return false;
+    }
+    *out = s->run;
+    return true;
 }

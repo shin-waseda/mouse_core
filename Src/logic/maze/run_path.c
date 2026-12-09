@@ -150,9 +150,10 @@ RunProfile RunProfile_ForSpeedsLarge(float vmax, float accel, float small_v, flo
     return prof;
 }
 
+static float CurveTimeAt(const RunProfile *prof, RunType type, float v);
+
 float RunProfile_CurveTime(const RunProfile *prof, RunType type) {
-    if (!RunType_IsTurn(type) || prof->v_turn[type] <= 0.0f) return 0.0f;
-    return (prof->turn_len[type] - prof->turn_pre[type] - prof->turn_post[type]) / prof->v_turn[type];
+    return CurveTimeAt(prof, type, prof->v_turn[type]);
 }
 
 bool RunType_IsLarge(RunType type) {
@@ -413,11 +414,20 @@ bool RunProfile_StraightTime(const RunProfile *prof, float dist, float v_in, flo
     return true;
 }
 
-// 指令iの前後で、直進の入りと出の速度に使う値(旋回ならその速度、列の端やSTOPなら0)
-static float BoundarySpeed(const RunList *list, const RunProfile *prof, int i) {
+// 指令iの前後で、直進の入りと出の速度に使う値(旋回ならその速度、列の端やSTOPなら0)。
+// v_turn が NULL でなければ、旋回の速度は種類ごとの prof->v_turn ではなく指令ごとの v_turn[i] を使う
+// (同じ種類の旋回でも場所によって速さを変える場合)。
+static float BoundarySpeedAt(const RunList *list, const RunProfile *prof, const float *v_turn, int i) {
     if (i < 0 || i >= (int)list->count) return 0.0f;
     RunType t = (RunType)list->items[i].type;
-    return RunType_IsTurn(t) ? prof->v_turn[t] : 0.0f;
+    if (!RunType_IsTurn(t)) return 0.0f;
+    return (v_turn != NULL) ? v_turn[i] : prof->v_turn[t];
+}
+
+// 旋回の曲線の部分を速さvで走る時間[s](RunProfile_CurveTime の、速さを指定できるもの)
+static float CurveTimeAt(const RunProfile *prof, RunType type, float v) {
+    if (!RunType_IsTurn(type) || v <= 0.0f) return 0.0f;
+    return (prof->turn_len[type] - prof->turn_pre[type] - prof->turn_post[type]) / v;
 }
 
 // 指令iが旋回なら、その前オフセット・後オフセット(旋回でなければ0)
@@ -469,6 +479,11 @@ bool RunList_EstimateTime(const RunList *list, const RunProfile *prof,
 
 bool RunList_EstimateTimeEnds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
                               float *total, float *times, uint16_t *bad_index) {
+    return RunList_EstimateTimeSpeeds(list, prof, v_start, v_end, NULL, total, times, bad_index);
+}
+
+bool RunList_EstimateTimeSpeeds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
+                                const float *v_turn, float *total, float *times, uint16_t *bad_index) {
     bool ok = true;
     float sum = 0.0f;
 
@@ -482,8 +497,8 @@ bool RunList_EstimateTimeEnds(const RunList *list, const RunProfile *prof, float
             float dist = (t == RUN_DIAG) ? (float)c->halves * DIAG_MM : (float)c->halves * SECTION_MM * 0.5f;
             // 列の端(先頭の前・STOP か終わり)は、v_start / v_end
             bool last = (i + 1u >= list->count) || (list->items[i + 1u].type == RUN_STOP);
-            float v_in  = (i == 0) ? v_start : BoundarySpeed(list, prof, (int)i - 1);
-            float v_out = last ? v_end : BoundarySpeed(list, prof, (int)i + 1);
+            float v_in  = (i == 0) ? v_start : BoundarySpeedAt(list, prof, v_turn, (int)i - 1);
+            float v_out = last ? v_end : BoundarySpeedAt(list, prof, v_turn, (int)i + 1);
             float off_in  = (i > 0) ? TurnPost(list, prof, (int)i - 1) : 0.0f;
             float off_out = TurnPre(list, prof, (int)i + 1);
             if (!RunProfile_LinkedStraightTime(prof, dist, v_in, off_in, v_out, off_out, &dt)) {
@@ -491,14 +506,15 @@ bool RunList_EstimateTimeEnds(const RunList *list, const RunProfile *prof, float
                 ok = false;
             }
         } else if (RunType_IsTurn(t)) {
-            dt = RunProfile_CurveTime(prof, t);
+            float v = BoundarySpeedAt(list, prof, v_turn, (int)i);
+            dt = CurveTimeAt(prof, t, v);
             // 旋回どうしが直接つながるときは、前の旋回の後オフセット + この旋回の前オフセットを
             // 長さ0の直進として加減速する(速度が違えば、そこで変える)
             if (i > 0 && RunType_IsTurn((RunType)list->items[i - 1].type)) {
                 float link;
-                if (!RunProfile_LinkedStraightTime(prof, 0.0f, BoundarySpeed(list, prof, (int)i - 1),
+                if (!RunProfile_LinkedStraightTime(prof, 0.0f, BoundarySpeedAt(list, prof, v_turn, (int)i - 1),
                                                    TurnPost(list, prof, (int)i - 1),
-                                                   prof->v_turn[t], prof->turn_pre[t], &link)) {
+                                                   v, prof->turn_pre[t], &link)) {
                     if (ok && bad_index != NULL) *bad_index = i;
                     ok = false;
                 }
@@ -511,6 +527,77 @@ bool RunList_EstimateTimeEnds(const RunList *list, const RunProfile *prof, float
     }
 
     *total = sum;
+    return ok;
+}
+
+// ---- 指令の列の旋回の速さを決める ----
+
+// 作業領域(run_path.c に1つだけ。下の経路の組み立ての作業領域とは別)
+static uint16_t s_spd_item[RUN_LIST_MAX];  // 境目の番号(1..m) → 旋回の指令の番号
+static float    s_spd_v[RUN_LIST_MAX + 2]; // 境目の速さ(0 と m+1 は列の端)
+static float    s_spd_ext[RUN_LIST_MAX + 1]; // 境目と境目の間で速度を変えられる長さ[mm]
+
+// 速さvから長さextを加速度aで変えて届く速さ。extが0なら速度を変えられない。
+// ほんのわずか下げるのは、浮動小数の丸めで「ぎりぎり届かない」と判定されるのを避けるため
+// (RunProfile_StraightTime の判定は v_out² − v_in² > 2a·dist なので、等号ぎりぎりの値が落ちる)。
+static float ReachSpeed(float v, float a, float ext) {
+    if (ext <= 0.0f) return v;
+    return 0.999999f * sqrtf(v * v + 2.0f * a * ext);
+}
+
+bool RunList_OptimizeTurnSpeeds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
+                                float *v_turn) {
+    for (uint16_t i = 0; i < RUN_LIST_MAX; i++) v_turn[i] = 0.0f;
+
+    // 旋回の指令を拾って、その速さの上限(prof->v_turn)を境目の速さの初期値にする
+    uint16_t m = 0;
+    for (uint16_t i = 0; i < list->count; i++) {
+        RunType t = (RunType)list->items[i].type;
+        if (!RunType_IsTurn(t)) continue;
+        s_spd_item[m] = i;
+        s_spd_v[m + 1] = prof->v_turn[t];
+        m++;
+    }
+    s_spd_v[0] = v_start;
+    s_spd_v[m + 1] = v_end;
+
+    // 境目と境目の間で加減速に使える長さ(間の直進 + 前の旋回の後オフセット + 次の旋回の前オフセット)。
+    // 旋回どうしが直結している所は直進が無いので、オフセットの中だけで速度を変える(RunProfile_LinkedStraightTime と同じ)
+    for (uint16_t j = 0; j <= m; j++) {
+        uint16_t from = (j == 0) ? 0u : (uint16_t)(s_spd_item[j - 1] + 1u);
+        uint16_t to = (j == m) ? list->count : s_spd_item[j];
+        float dist = 0.0f;
+        for (uint16_t i = from; i < to; i++) {
+            RunType t = (RunType)list->items[i].type;
+            if (t == RUN_STRAIGHT) dist += (float)list->items[i].halves * SECTION_MM * 0.5f;
+            else if (t == RUN_DIAG) dist += (float)list->items[i].halves * DIAG_MM;
+        }
+        float off_in = (j == 0) ? 0.0f : prof->turn_post[list->items[s_spd_item[j - 1]].type];
+        float off_out = (j == m) ? 0.0f : prof->turn_pre[list->items[s_spd_item[j]].type];
+        s_spd_ext[j] = dist + off_in + off_out;
+    }
+
+    // 前向き(加速で届く上限)→ 後ろ向き(減速で落とせる上限)の2回で厳密に求まる。
+    //   前向きの後: f[i] = min_{j≤i}(上限_j から加速して i に届く速さ)
+    //   後ろ向きの後: u[i] = min_{k≥i}(f[k] から減速して i に落とせる速さ)
+    // 「j より前から加速して i を通り過ぎ、また戻る」ような組み合わせは必ず上の値より大きいので、
+    // これで「実現可能な範囲での成分ごと最大」になる。時間は各速さについて単調に減るので、それが最短。
+    for (uint16_t j = 0; j < m; j++) {
+        float lim = ReachSpeed(s_spd_v[j], prof->accel, s_spd_ext[j]);
+        if (s_spd_v[j + 1] > lim) s_spd_v[j + 1] = lim;
+    }
+    for (uint16_t j = m + 1; j > 1; j--) {
+        float lim = ReachSpeed(s_spd_v[j], prof->decel, s_spd_ext[j - 1]);
+        if (s_spd_v[j - 1] > lim) s_spd_v[j - 1] = lim;
+    }
+
+    bool ok = true;
+    for (uint16_t j = 1; j <= m; j++) {
+        uint16_t i = s_spd_item[j - 1];
+        // 超信地旋回は速さ0のまま(上限が0)。それ以外で0まで落ちたら走れない
+        if (s_spd_v[j] <= 0.0f && prof->v_turn[list->items[i].type] > 0.0f) ok = false;
+        v_turn[i] = s_spd_v[j];
+    }
     return ok;
 }
 
