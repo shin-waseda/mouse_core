@@ -52,11 +52,10 @@ RunProfile RunProfile_Default(void) {
     return p;
 }
 
-static void SetTurn(RunTurnSpec turns[RUN_TYPE_COUNT], RunType r, RunType l, const SlalomParams *p,
-                    float pre, float post) {
-    RunTurnSpec t = { p->v_mm_s, p->omega_dps, p->alpha_dps2, p->angle_deg, pre, post };
-    turns[r] = t;
-    turns[l] = t;
+// 旋回 r(と左右を入れ替えた l)の動きを、速さ v_mm_s の形にして turns へ書く
+static void SetTurnBoth(RunTurnSpec turns[RUN_TYPE_COUNT], RunType r, RunType l, float v_mm_s) {
+    if (!RunType_TurnSpecAt(r, v_mm_s, &turns[r])) return;
+    turns[l] = turns[r];
 }
 
 bool RunType_DiagTurnSpec(RunType type, float v_mm_s, RunTurnSpec *out) {
@@ -95,6 +94,39 @@ bool RunType_DiagTurnSpec(RunType type, float v_mm_s, RunTurnSpec *out) {
     return true;
 }
 
+bool RunType_TurnSpecAt(RunType type, float v_mm_s, RunTurnSpec *out) {
+    if (RunType_DiagTurnSpec(type, v_mm_s, out)) return true; // 斜めの旋回(オフセットは軌跡で決まるので速さによらない)
+    SlalomParams p;
+    SlalomOffsets o;
+    switch (type) {
+        case RUN_SMALL90_R:
+        case RUN_SMALL90_L:
+            // 小回り: 探索と同じ形(SLALOM_*)。前後のオフセットはずれのモデルから
+            p = (SlalomParams){ SLALOM_V_MM_S, SLALOM_OMEGA_DPS, SLALOM_ALPHA_DPS2, 90.0f };
+            if (v_mm_s > 0.0f) Slalom_ScaleToSpeed(&p, v_mm_s);
+            o = Slalom_SmallTurnOffsets(&p);
+            break;
+        case RUN_LARGE90_R:
+        case RUN_LARGE90_L:
+            // 大回り: 前後のオフセットはスリップのモデル + *_ADJ(SLIP の LARGE90・LARGE180 と同じ)
+            p = (SlalomParams){ FAST_LARGE90_V_MM_S, FAST_LARGE90_OMEGA_DPS, FAST_LARGE90_ALPHA_DPS2, 90.0f };
+            if (v_mm_s > 0.0f) Slalom_ScaleToSpeed(&p, v_mm_s);
+            o = Slalom_Large90Offsets(&p);
+            break;
+        case RUN_LARGE180_R:
+        case RUN_LARGE180_L:
+            p = (SlalomParams){ FAST_LARGE180_V_MM_S, 0.0f, FAST_LARGE180_ALPHA_DPS2, 180.0f };
+            Slalom_SolveOmegaForSide(&p, SECTION_MM); // 横にちょうど1区画移る角速度(FAST_LARGE180_V_MM_S のとき)
+            if (v_mm_s > 0.0f) Slalom_ScaleToSpeed(&p, v_mm_s);
+            o = Slalom_Large180Offsets(&p);
+            break;
+        default:
+            return false; // 直進・STOP・超信地旋回
+    }
+    *out = (RunTurnSpec){ p.v_mm_s, p.omega_dps, p.alpha_dps2, p.angle_deg, o.pre_mm, o.post_mm };
+    return true;
+}
+
 RunProfile RunProfile_ForSpeeds(float vmax, float accel, float small_v, RunTurnSpec turns[RUN_TYPE_COUNT]) {
     return RunProfile_ForSpeedsLarge(vmax, accel, small_v, FAST_LARGE90_V_MM_S, FAST_LARGE180_V_MM_S, turns);
 }
@@ -108,24 +140,11 @@ RunProfile RunProfile_ForSpeedsLarge(float vmax, float accel, float small_v, flo
         turns[t] = zero;
     }
 
-    // 小回り: 探索と同じ形(SLALOM_*)を small_v にする。前後のオフセットはずれのモデルから
-    SlalomParams small = { SLALOM_V_MM_S, SLALOM_OMEGA_DPS, SLALOM_ALPHA_DPS2, 90.0f };
-    Slalom_ScaleToSpeed(&small, small_v);
-    SlalomOffsets so = Slalom_SmallTurnOffsets(&small);
-    SetTurn(turns, RUN_SMALL90_R, RUN_SMALL90_L, &small, so.pre_mm, so.post_mm);
-
-    // 大回り: FAST_LARGE* の形を、曲がる軌跡を変えずに large90_v・large180_v にする(角速度は速さに比例、角加速度は2乗に比例)。
-    // 前後のオフセットはスリップのモデル + *_ADJ(Slalom_Large90Offsets / Slalom_Large180Offsets。SLIP の LARGE90・LARGE180 と同じ)
-    SlalomParams l90 = { FAST_LARGE90_V_MM_S, FAST_LARGE90_OMEGA_DPS, FAST_LARGE90_ALPHA_DPS2, 90.0f };
-    Slalom_ScaleToSpeed(&l90, large90_v);
-    SlalomOffsets o90 = Slalom_Large90Offsets(&l90);
-    SetTurn(turns, RUN_LARGE90_R, RUN_LARGE90_L, &l90, o90.pre_mm, o90.post_mm);
-
-    SlalomParams l180 = { FAST_LARGE180_V_MM_S, 0.0f, FAST_LARGE180_ALPHA_DPS2, 180.0f };
-    Slalom_SolveOmegaForSide(&l180, SECTION_MM); // 横にちょうど1区画移る角速度(FAST_LARGE180_V_MM_S のとき)
-    Slalom_ScaleToSpeed(&l180, large180_v);
-    SlalomOffsets o180 = Slalom_Large180Offsets(&l180);
-    SetTurn(turns, RUN_LARGE180_R, RUN_LARGE180_L, &l180, o180.pre_mm, o180.post_mm);
+    // 小回り・大回り: 探索と同じ形(SLALOM_*)・FAST_LARGE* の形を、曲がる軌跡を変えずに選んだ速さにする
+    // (前後のオフセットもその速さで決める。RunType_TurnSpecAt)
+    SetTurnBoth(turns, RUN_SMALL90_R, RUN_SMALL90_L, small_v);
+    SetTurnBoth(turns, RUN_LARGE90_R, RUN_LARGE90_L, large90_v);
+    SetTurnBoth(turns, RUN_LARGE180_R, RUN_LARGE180_L, large180_v);
 
     // 斜め: 入りと出は同じ形で、折れ線の前後が入れ替わる
     for (int t = RUN_D45IN_R; t < RUN_TYPE_COUNT; t++) {
@@ -805,12 +824,30 @@ static bool Demote(const RunList *list, int i) {
 // s_limit・s_diag_off に従って指令の列を作り、加速度が足りない直進があれば、隣の大回り・斜めを下げて作り直す
 // (1回で1つの区画の制限が1段下がるので、3 × 区画数 回で必ず終わる)。小回りでも足りなければ、そのまま返す。
 // 見積もりの時間を *total に、加速度が足りたかを *feasible に書く。作れなければ false
+// v_turn が NULL でなければ、旋回の速さを指令ごとに決め(RunList_OptimizeTurnSpeeds)、その速さで時間と
+// 加速度の足りるかを見る。速さを落としても加減速が入りきらない旋回(速さが0まで落ちる)があるときだけ下げる
 static bool BuildFeasible(uint16_t last, bool use_large, bool use_diag, const RunProfile *prof, RunList *out,
-                          float *total, bool *feasible) {
+                          float *total, bool *feasible, float *v_turn) {
     for (uint32_t guard = 0; guard <= 3u * ((uint32_t)last + 1u); guard++) {
         if (!BuildRun(last, use_large, use_diag, out)) return false;
         uint16_t bad;
-        *feasible = RunList_EstimateTime(out, prof, total, NULL, &bad);
+        if (v_turn != NULL) {
+            bool opt = RunList_OptimizeTurnSpeeds(out, prof, 0.0f, 0.0f, v_turn);
+            *feasible = RunList_EstimateTimeSpeeds(out, prof, 0.0f, 0.0f, v_turn, total, NULL, &bad);
+            if (!opt) {
+                // 速さが0まで落ちる旋回がある(遅くしても入りきらない)。その旋回を下げる
+                *feasible = false;
+                for (uint16_t i = 0; i < out->count; i++) {
+                    RunType t = (RunType)out->items[i].type;
+                    if (RunType_IsTurn(t) && !RunType_IsPivot(t) && v_turn[i] <= 0.0f) {
+                        bad = i;
+                        break;
+                    }
+                }
+            }
+        } else {
+            *feasible = RunList_EstimateTime(out, prof, total, NULL, &bad);
+        }
         if (*feasible) return true;
         // 直進なら前後の旋回、旋回(速度の違う旋回が直接つながる)ならその旋回と1つ前
         bool demoted = Demote(out, (int)bad - 1);
@@ -821,13 +858,72 @@ static bool BuildFeasible(uint16_t last, bool use_large, bool use_diag, const Ru
     return true;
 }
 
+// s_limit・s_diag_off を初めから作り直して指令の列を作り、斜めの区間ごとに「やめた方が速ければやめる」をくり返す。
+// 見積もりの時間を *total、加速度が足りたかを *feasible に書く(v_turn は BuildFeasible と同じ意味)。作れなければ false
+static bool SearchRun(uint16_t last, uint16_t moves, bool use_large, bool use_diag, const RunProfile *prof,
+                      float *v_turn, RunList *out, float *total, bool *feasible) {
+    for (uint16_t k = 0; k <= moves; k++) {
+        s_limit[k] = LARGE_ALL;
+        s_diag_off[k] = false;
+    }
+    if (use_diag) DiagContinuable(last);
+    if (!BuildFeasible(last, use_large, use_diag, prof, out, total, feasible, v_turn)) return false;
+    if (!use_diag) return true;
+
+    // 斜めの区間ごとに、やめた(その入りの区画から斜めに入らない)方が速ければやめる。
+    // やめると前後の形が変わって別の所から斜めが始まることもあるので、変わらなくなるまでくり返す
+    // (やめる区画は増えるだけなので、区画の数の回数で終わる)
+    static RunList trial;
+    static float trial_v[RUN_LIST_MAX];
+    static uint8_t save_limit[RUN_LIST_MAX];
+    static bool save_off[RUN_LIST_MAX];
+    static uint16_t save_cell[RUN_LIST_MAX];
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint16_t i = 0; i < out->count; i++) {
+            RunType t = (RunType)out->items[i].type;
+            if (t != RUN_D45IN_R && t != RUN_D45IN_L && t != RUN_D135IN_R && t != RUN_D135IN_L) continue;
+            uint16_t cell = s_item_cell[i];
+            memcpy(save_limit, s_limit, sizeof(save_limit));
+            memcpy(save_off, s_diag_off, sizeof(save_off));
+            memcpy(save_cell, s_item_cell, sizeof(save_cell));
+            s_diag_off[cell] = true;
+            float t_trial;
+            bool f_trial;
+            if (!BuildFeasible(last, use_large, use_diag, prof, &trial, &t_trial, &f_trial,
+                               (v_turn != NULL) ? trial_v : NULL)) {
+                return false;
+            }
+            // 加速度が足りるようになるか、同じなら時間が短くなればやめる(同じ時間なら斜めのまま)
+            if ((f_trial && !*feasible) || (f_trial == *feasible && t_trial < *total - 1e-6f)) {
+                *out = trial;
+                if (v_turn != NULL) memcpy(v_turn, trial_v, sizeof(trial_v));
+                *total = t_trial;
+                *feasible = f_trial;
+                changed = true;
+                break; // 指令の列が変わったので、初めから見直す
+            }
+            memcpy(s_limit, save_limit, sizeof(save_limit));
+            memcpy(s_diag_off, save_off, sizeof(save_off));
+            memcpy(s_item_cell, save_cell, sizeof(save_cell));
+        }
+    }
+    return true;
+}
+
 bool RunPath_FromRoute(const CommandList *route, const RunProfile *prof, bool use_large,
                        RunList *out) {
-    return RunPath_FromRouteEx(route, prof, use_large, false, out);
+    return RunPath_FromRouteOpt(route, prof, use_large, false, NULL, out);
 }
 
 bool RunPath_FromRouteEx(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
                          RunList *out) {
+    return RunPath_FromRouteOpt(route, prof, use_large, use_diag, NULL, out);
+}
+
+bool RunPath_FromRouteOpt(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
+                          float *v_turn, RunList *out) {
     // 1区画ずつの曲がり方に展開する。moves[0]はスタートから出るときの向き変え。
     uint16_t moves = 0;
     for (uint16_t i = 0; i < route->count; i++) {
@@ -851,50 +947,26 @@ bool RunPath_FromRouteEx(const CommandList *route, const RunProfile *prof, bool 
 
     // s_turn[k] (k = 1 .. moves-1) が区画kでの曲がり方。区画movesがゴール。
     uint16_t last = (uint16_t)(moves - 1);
-    for (uint16_t k = 0; k <= moves; k++) {
-        s_limit[k] = LARGE_ALL;
-        s_diag_off[k] = false;
-    }
-    if (use_diag) DiagContinuable(last);
-
     float total;
     bool feasible;
-    if (!BuildFeasible(last, use_large, use_diag, prof, out, &total, &feasible)) return false;
-    if (!use_diag) return true;
+    if (!SearchRun(last, moves, use_large, use_diag, prof, v_turn, out, &total, &feasible)) return false;
+    if (v_turn == NULL || !use_diag) return true;
 
-    // 斜めの区間ごとに、やめた(その入りの区画から斜めに入らない)方が速ければやめる。
-    // やめると前後の形が変わって別の所から斜めが始まることもあるので、変わらなくなるまでくり返す
-    // (やめる区画は増えるだけなので、区画の数の回数で終わる)
-    static RunList trial;
-    static uint8_t save_limit[RUN_LIST_MAX];
-    static bool save_off[RUN_LIST_MAX];
-    static uint16_t save_cell[RUN_LIST_MAX];
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (uint16_t i = 0; i < out->count; i++) {
-            RunType t = (RunType)out->items[i].type;
-            if (t != RUN_D45IN_R && t != RUN_D45IN_L && t != RUN_D135IN_R && t != RUN_D135IN_L) continue;
-            uint16_t cell = s_item_cell[i];
-            memcpy(save_limit, s_limit, sizeof(save_limit));
-            memcpy(save_off, s_diag_off, sizeof(save_off));
-            memcpy(save_cell, s_item_cell, sizeof(save_cell));
-            s_diag_off[cell] = true;
-            float t_trial;
-            bool f_trial;
-            if (!BuildFeasible(last, use_large, use_diag, prof, &trial, &t_trial, &f_trial)) return false;
-            // 加速度が足りるようになるか、同じなら時間が短くなればやめる(同じ時間なら斜めのまま)
-            if ((f_trial && !feasible) || (f_trial == feasible && t_trial < total - 1e-6f)) {
-                *out = trial;
-                total = t_trial;
-                feasible = f_trial;
-                changed = true;
-                break; // 指令の列が変わったので、初めから見直す
-            }
-            memcpy(s_limit, save_limit, sizeof(save_limit));
-            memcpy(s_diag_off, save_off, sizeof(save_off));
-            memcpy(s_item_cell, save_cell, sizeof(save_cell));
-        }
+    // 指令ごとの速さで作ると、速さを落として使える斜めを残すので、「斜めをやめるか」の判断が種類ごとの速さのときと
+    // 変わる(やめる所を1つずつ試す探し方なので、残した方から始めると違う所で止まる)。どちらが速いかは迷路によるので、
+    // 種類ごとの速さで作った列も作り、指令ごとの速さで数えて速い方を採る
+    // (これで「指令ごとに決める方がいつも同じか速い」になる。2026-12-02: 54 迷路の平均で、これを入れないと
+    //  入れた場合より 0.4〜1.7% 遅かった)
+    static RunList alt;
+    static float alt_v[RUN_LIST_MAX];
+    float t_alt;
+    bool f_alt;
+    if (!SearchRun(last, moves, use_large, use_diag, prof, NULL, &alt, &t_alt, &f_alt)) return true;
+    bool opt_alt = RunList_OptimizeTurnSpeeds(&alt, prof, 0.0f, 0.0f, alt_v);
+    f_alt = RunList_EstimateTimeSpeeds(&alt, prof, 0.0f, 0.0f, alt_v, &t_alt, NULL, NULL) && opt_alt;
+    if ((f_alt && !feasible) || (f_alt == feasible && t_alt < total - 1e-6f)) {
+        *out = alt;
+        memcpy(v_turn, alt_v, sizeof(alt_v));
     }
     return true;
 }

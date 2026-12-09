@@ -183,6 +183,14 @@ float RunType_TurnDeg(RunType type);
 // 斜めの旋回でなければ false。
 bool RunType_DiagLegs(RunType type, float *leg_in_mm, float *leg_out_mm);
 
+// 旋回 type(右・左どちらでも)の動きを、曲がる軌跡を変えずに速さ v_mm_s にして *out に書く
+// (角速度は速さに比例、角加速度は2乗に比例。v_mm_s が 0 以下なら SLALOM_*・FAST_* の速さのまま)。
+// RunProfile_ForSpeedsLarge が作る形と同じもので、前後のオフセットもその速さで決める
+// (小回り・大回りはスリップを打ち消す分が速さで変わる。斜めは軌跡で決まるので変わらない)。
+// 旋回でなければ(超信地旋回も)false。
+// RunList_OptimizeTurnSpeeds で決めた速さで旋回を走るのに使う(2026-12-01)。
+bool RunType_TurnSpecAt(RunType type, float v_mm_s, RunTurnSpec *out);
+
 // 斜めの旋回 type(右・左どちらでも)の動きを、FAST_D45*・FAST_D135*・FAST_DV90*・FAST_DV90P* の形を曲がる軌跡を変えずに
 // 速さ v_mm_s にして *out に書く(角速度は速さに比例、角加速度は2乗に比例。v_mm_s が 0 以下なら FAST_D* の速さのまま)。
 // 前後のオフセットは角までの折れ線から(RunProfile_ForSpeeds と同じ。軌跡が変わらないので速さによらない)。
@@ -279,6 +287,18 @@ bool RunPath_FromRoute(const CommandList *route, const RunProfile *prof, bool us
 // (変わらなくなるまでくり返す。同じ時間なら斜めのまま)。作業領域(約1.6KB)は run_path.c に1つだけ置く。
 bool RunPath_FromRouteEx(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
                          RunList *out);
+
+// RunPath_FromRouteEx の、旋回の速さを指令ごとに決めながら作るもの(2026-12-01)。
+// 加速度が足りるかと見積もりの時間を、RunList_OptimizeTurnSpeeds で決めた指令ごとの速さで見るので、
+// 「種類ごとの速さのままでは前後の加減速が入りきらない」斜め・大回りを、やめる代わりに遅くして使える
+// (遅くしても入りきらない所だけ、今までどおりやめる)。
+// v_turn が NULL でなければ、作った列の指令ごとの旋回の速さ[mm/s]を書く(RUN_LIST_MAX 個。旋回でない指令は0)。
+// この速さで走り(app の RunList_Drive)、この速さで時間を数えること(RunList_EstimateTimeSpeeds)。
+// 斜めを残すと「どの斜めをやめるか」の探し方が別の所で止まるので、種類ごとの速さで作った列も作り、指令ごとの速さで
+// 数えて速い方を返す(= RunPath_FromRouteEx の列より遅くならない。そのぶん作る時間は2倍かかる)。
+// v_turn が NULL なら RunPath_FromRouteEx と同じ(種類ごとの速さだけで作る)。
+bool RunPath_FromRouteOpt(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
+                          float *v_turn, RunList *out);
 
 // 区画の経路を、曲がる区画の中心で止まって超信地旋回する指令の列にする(直進は中心から中心、STRAIGHT と PIVOT90 だけ)。
 // 最初の指令が直進でない・180°の向き変えがある・長すぎる場合はfalse。
