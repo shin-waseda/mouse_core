@@ -136,6 +136,14 @@ typedef struct {
     float post_mm;    // 後ろのオフセット
 } RunTurnSpec;
 
+// 斜めの旋回の速さを、小回りの速さ(small_v)に比例させるか(2026-12-10)。
+// 1 なら FAST_D* の速さ × (small_v / SLALOM_V_MM_S)。小回りだけ速くしたときに斜めが相対的に遅くなって
+// 選ばれなくなるのを防ぐ(横加速度で見ると、小回りは 0.40〜0.90G まで上げられるのに斜めは 0.26G 固定だった)。
+// 既定の速さ(small_v = SLALOM_V_MM_S)では倍率 1 で、2026-12-10 より前と同じ。0 にすると FAST_D* の固定値。
+#ifndef FAST_DIAG_FOLLOW_SMALL
+#define FAST_DIAG_FOLLOW_SMALL 1
+#endif
+
 // 直進の最高速度 vmax・加速度 accel・小回りの速さ small_v で走るときの、旋回の動き(turns[RunType]、右と左に同じ値)と、
 // それを使う RunProfile を作る。小回りは探索と同じ形(SLALOM_*)を small_v にして、前後のオフセットはスラロームのずれの
 // モデル(Slalom_SmallTurnOffsets)で計算する。大回り 90°・180° は FAST_LARGE* の速さと形(+ *_ADJ)。

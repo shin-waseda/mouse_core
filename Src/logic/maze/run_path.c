@@ -146,9 +146,17 @@ RunProfile RunProfile_ForSpeedsLarge(float vmax, float accel, float small_v, flo
     SetTurnBoth(turns, RUN_LARGE90_R, RUN_LARGE90_L, large90_v);
     SetTurnBoth(turns, RUN_LARGE180_R, RUN_LARGE180_L, large180_v);
 
-    // 斜め: 入りと出は同じ形で、折れ線の前後が入れ替わる
+    // 斜め: 入りと出は同じ形で、折れ線の前後が入れ替わる。
+    // 速さは小回りに合わせて比例させる(FAST_DIAG_FOLLOW_SMALL。2026-12-10)。
+    // FAST_D* の固定値のままだと、小回りだけ速くしたときに斜めが相対的に遅くなって選ばれなくなる
+    // (横加速度 v × ω で比べると、小回りは 500mm/s で 0.40G・750mm/s で 0.90G まで上がるのに、
+    //  斜めは 0.26〜0.28G のまま。実測: 小回りを 600 以上にすると 45° の圧縮が割に合わなくなる)。
+    // 倍率は小回りの速さの比なので、既定(small_v = SLALOM_V_MM_S)では 1 = FAST_D* のまま。
+    float dscale = (FAST_DIAG_FOLLOW_SMALL && small_v > 0.0f) ? (small_v / SLALOM_V_MM_S) : 1.0f;
     for (int t = RUN_D45IN_R; t < RUN_TYPE_COUNT; t++) {
-        RunType_DiagTurnSpec((RunType)t, 0.0f, &turns[t]); // 斜めの旋回でなければ書かない
+        RunTurnSpec base;
+        if (!RunType_DiagTurnSpec((RunType)t, 0.0f, &base)) continue; // 斜めの旋回でなければ書かない
+        RunType_DiagTurnSpec((RunType)t, base.v_mm_s * dscale, &turns[t]);
     }
 
     RunProfile prof = RunProfile_Default();
