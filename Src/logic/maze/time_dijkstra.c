@@ -193,18 +193,24 @@ typedef struct {
     WallView view;
     const MazePos *goals;
     uint8_t goal_count;
+    const RunProfile *prof;
+    const float *speed;    // 速度の添字ごとの速さ(旋回の変種の速さ、静止は0)
+    const float *off_post; // 後オフセット
+    const float *off_pre;  // 前オフセット
 } Ctx;
 
 static bool IsGoal(const Ctx *c, MazePos p) {
     return MazePos_InList(p, c->goals, c->goal_count);
 }
 
-static void Relax(Ctx *c, TimeNodeIndex v, uint32_t t, uint8_t type, uint8_t halves, uint8_t next_var) {
+static void Relax(Ctx *c, TimeNodeIndex v, uint32_t t, uint8_t type, uint8_t halves, uint8_t next_var,
+                  uint8_t goal_tail) {
     if (t >= c->s->time_us[v]) return;
     c->s->time_us[v] = t;
     c->s->next[v].type = type;
     c->s->next[v].halves = halves;
     c->s->next[v].next_var = next_var;
+    c->s->next[v].goal_tail = goal_tail;
     Heap_PushOrDecrease(c->s, v);
 }
 
@@ -277,7 +283,9 @@ static bool TurnEntry(const Ctx *c, RunPos q, RunType type, RunPos *entry) {
 // 位置qを出口とする全ての旋回・全ての速さの段について、その入口のノードへ
 // 「旋回の時間 + tail_us[旋回の変種]」を入れる(TIME_INF の変種は使わない)。
 // halves と next_var は、旋回の後の直進の長さと、その後のノードの変種(TIME_NEXT_STOP 可)。
-static void RelaxTurnsInto(Ctx *c, RunPos q, const uint32_t *tail_us, uint8_t halves, uint8_t next_var) {
+// goal_tail は、next_var が TIME_NEXT_STOP のときの、直進のうちゴールの境目より後ろの長さ。
+static void RelaxTurnsInto(Ctx *c, RunPos q, const uint32_t *tail_us, uint8_t halves, uint8_t next_var,
+                           uint8_t goal_tail) {
     static const RunType kTurns[] = {
         RUN_SMALL90_R, RUN_SMALL90_L, RUN_LARGE90_R, RUN_LARGE90_L, RUN_LARGE180_R, RUN_LARGE180_L,
         // ここから斜め(use_diag のときだけ)
@@ -297,20 +305,51 @@ static void RelaxTurnsInto(Ctx *c, RunPos q, const uint32_t *tail_us, uint8_t ha
                 if (!TurnEntry(c, q, type, &e)) break;
                 got = true;
             }
-            Relax(c, Node(e, var), c->s->turn_us[type][l] + tail_us[var], (uint8_t)type, halves, next_var);
+            Relax(c, Node(e, var), c->s->turn_us[type][l] + tail_us[var], (uint8_t)type, halves, next_var,
+                  goal_tail);
         }
     }
 }
 
-// ゴールの区画gの中心(向きdで入って止まる)からまっすぐ戻った各位置について、
-// そこを出口とする旋回の入口へ「旋回 + まっすぐ進んでゴールの中心で止まる」時間を入れる
+// 旋回の変種 var の速さで入る最後の直進(長さ before + after、ゴールの中で止まる)の、ゴールの境目(始めから before)を
+// 越えるまでの時間[µs](前の旋回の後オフセットを含む。RunList_EstimateRace と同じ数え方)。止まりきれなければ TIME_INF
+static uint32_t GoalLegUs(const Ctx *c, int var, float before, float after) {
+    float dist = before + after;
+    float v = c->speed[var], off = c->off_post[var], t;
+    if (!RunProfile_LinkedStraightTime(c->prof, dist, v, off, 0.0f, 0.0f, &t)) return TIME_INF;
+    RunProfile_StraightTimeTo(c->prof, dist, v, 0.0f, before, &t);
+    if (off > 0.0f && v > 0.0f) t += off / v;
+    return SecondsToUs(t);
+}
+
+// ゴールの境目 p(直交の境目か斜めの点。区画 p.cell はゴールで、手前の区画はゴールでない)を越えて tail だけ進んで止まる。
+// p からまっすぐ戻った各位置について、そこを出口とする旋回の入口へ「旋回 + まっすぐ進んでゴールの境目を越える」時間を入れる
+static void SeedGoalLine(Ctx *c, RunPos p, uint8_t tail) {
+    bool diag = (p.kind == POS_DIAG);
+    float unit = diag ? DIAG_MM : SECTION_MM * 0.5f;
+    RunPos q = p;
+    for (uint8_t k = 0; k <= HALVES_MAX; k++) {
+        if (k > 0 && !(diag ? StepBackDiag(c, &q) : StepBack(c, &q))) break;
+        uint32_t t[TIME_VAR_COUNT];
+        for (int var = 0; var < TIME_VAR_COUNT; var++) t[var] = GoalLegUs(c, var, (float)k * unit, (float)tail * unit);
+        RelaxTurnsInto(c, q, t, (uint8_t)(k + tail), TIME_NEXT_STOP, tail);
+    }
+}
+
+// ゴールの区画 g に向き d で入る所がゴールの境目(手前の区画がゴールでなく、間に壁がない)なら、そこから入る直交・斜めの
+// 最後の直進を入れる(止まる所はゴールの区画の中で一番遠い所。RunGoal_StraightTail・RunGoal_DiagTail)
 static void SeedGoal(Ctx *c, MazePos g, Direction d) {
-    RunPos q = { g, d, POS_CENTER, 0 };
-    for (uint8_t k = 1; k <= HALVES_MAX; k++) {
-        if (!StepBack(c, &q)) break;
-        uint32_t tail[TIME_VAR_COUNT];
-        for (int var = 0; var < TIME_VAR_COUNT; var++) tail[var] = c->s->straight_us[k][var][SPEED_STOP];
-        RelaxTurnsInto(c, q, tail, k, TIME_NEXT_STOP);
+    MazePos p;
+    if (!MazePos_Step(g, Dir_Opposite(d), &p)) return;
+    if (IsGoal(c, p) || WallMap_HasWall(c->map, p, d, c->view)) return;
+    RunPos edge = { g, d, POS_EDGE, 0 };
+    SeedGoalLine(c, edge, RunGoal_StraightTail(c->map, c->view, c->goals, c->goal_count, g, d));
+    if (!c->s->use_diag) return;
+    for (int z = 1; z >= -1; z -= 2) {
+        uint8_t tail = RunGoal_DiagTail(c->map, c->view, c->goals, c->goal_count, g, d, z);
+        if (tail == 0u) continue; // 斜めのままでは止まれない
+        RunPos dp = { g, d, POS_DIAG, (int8_t)z };
+        SeedGoalLine(c, dp, tail);
     }
 }
 
@@ -326,7 +365,7 @@ static void RelaxPreds(Ctx *c, TimeNodeIndex u, RunPos q, int var_u) {
             uint32_t st = diag ? c->s->diag_us[h][var][var_u] : c->s->straight_us[h][var][var_u];
             tail[var] = (st == TIME_INF) ? TIME_INF : t_u + st;
         }
-        RelaxTurnsInto(c, q, tail, h, (uint8_t)var_u);
+        RelaxTurnsInto(c, q, tail, h, (uint8_t)var_u, 0);
     }
 }
 
@@ -385,13 +424,14 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
         s->next[i].type = 0xFF;
         s->next[i].halves = 0;
         s->next[i].next_var = 0;
+        s->next[i].goal_tail = 0;
         s->heap_pos[i] = HEAP_NONE;
     }
     s->heap_size = 0;
 
-    Ctx c = { s, map, view, goals, goal_count };
+    Ctx c = { s, map, view, goals, goal_count, prof, speed, off_post, off_pre };
 
-    // ゴールの区画の中心で止まる直前の旋回
+    // ゴールの境目を越える直前の旋回
     for (uint8_t i = 0; i < goal_count; i++) {
         for (int d = 0; d < 4; d++) SeedGoal(&c, goals[i], (Direction)d);
     }
@@ -405,20 +445,24 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
         RelaxPreds(&c, u, q, var);
     }
 
-    // スタート: 中心から向きheadingへまっすぐ半区画ずつ進み、最初の旋回を始める位置へ
-    // (またはそのままゴールの中心へ)
+    // スタート: 中心から prof->start_mm 手前で止まっている所から、向きheadingへまっすぐ半区画ずつ進み、
+    // 最初の旋回を始める位置へ(またはそのままゴールの境目を越えて止まる)。
+    // 時間はスタートの区画の境目(中心から半区画)を越えてから数える
     s->start = start;
     s->start_heading = heading;
     s->start_time_us = TIME_INF;
     s->start_halves = 0;
     s->start_var = 0;
     s->start_to_goal = false;
+    s->start_goal_tail = 0;
     if (IsGoal(&c, start)) {
         s->start_time_us = 0;
         s->start_to_goal = true;
         FinishRun(s, prof);
         return;
     }
+    const float half = SECTION_MM * 0.5f;
+    const float x_start = prof->start_mm + half; // スタートの区画の境目(走り出す所から)
     RunPos q = { start, heading, POS_CENTER, 0 };
     for (uint8_t h = 1; h <= HALVES_MAX; h++) {
         // 半区画進む
@@ -428,23 +472,35 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
             if (!MazePos_Step(q.cell, heading, &p)) break;
             q.cell = p;
             q.kind = POS_EDGE;
-        } else {
-            q.kind = POS_CENTER;
-            if (IsGoal(&c, q.cell)) { // ゴールの中心で止まる
-                uint32_t t = s->straight_us[h][SPEED_STOP][SPEED_STOP];
+            if (IsGoal(&c, q.cell)) { // ゴールの境目を越えて、まっすぐ進んで止まる
+                uint8_t tail = RunGoal_StraightTail(map, view, goals, goal_count, q.cell, heading);
+                float dist = prof->start_mm + (float)(h + tail) * half, t0, t1;
+                RunProfile_StraightTimeTo(prof, dist, 0.0f, 0.0f, x_start, &t0);
+                RunProfile_StraightTimeTo(prof, dist, 0.0f, 0.0f, prof->start_mm + (float)h * half, &t1);
+                uint32_t t = SecondsToUs(t1 - t0);
                 if (t < s->start_time_us) {
                     s->start_time_us = t;
-                    s->start_halves = h;
+                    s->start_halves = (uint8_t)(h + tail);
+                    s->start_goal_tail = tail;
                     s->start_to_goal = true;
                 }
                 break;
             }
+        } else {
+            q.kind = POS_CENTER;
         }
+        float dist = prof->start_mm + (float)h * half;
         for (int var = 0; var < TIME_ORTH_VAR_COUNT; var++) {
             if (ClassKind(VarClass(var)) != q.kind) continue;
             uint32_t rest = s->time_us[Node(q, var)];
-            uint32_t t = s->straight_us[h][SPEED_STOP][var];
-            if (rest == TIME_INF || t == TIME_INF) continue;
+            if (rest == TIME_INF) continue;
+            // 最初の直進のうち、スタートの区画の境目を越えてから次の旋回の前オフセットの終わりまで
+            float t_lead, t_x0, t_end;
+            if (!RunProfile_LinkedStraightTime(prof, dist, 0.0f, 0.0f, speed[var], off_pre[var], &t_lead)) continue;
+            RunProfile_StraightTimeTo(prof, dist, 0.0f, speed[var], x_start, &t_x0);
+            RunProfile_StraightTimeTo(prof, dist, 0.0f, speed[var], dist, &t_end);
+            float lead = t_end - t_x0 + ((off_pre[var] > 0.0f && speed[var] > 0.0f) ? off_pre[var] / speed[var] : 0.0f);
+            uint32_t t = SecondsToUs(lead);
             if (t + rest < s->start_time_us) {
                 s->start_time_us = t + rest;
                 s->start_halves = h;
@@ -501,9 +557,13 @@ static bool BuildRunInto(const TimeSolver *s, const RunProfile *prof, RunList *o
     RunCommand stop = { RUN_STOP, 0 };
     if (s->start_halves == 0) return RunList_Push(out, stop); // スタートがゴール
 
+    out->start_mm = prof->start_mm; // スタートの区画で置いた所から、止まらずに走り出す
     RunCommand first = { RUN_STRAIGHT, s->start_halves };
     if (!RunList_Push(out, first)) return false;
-    if (s->start_to_goal) return RunList_Push(out, stop);
+    if (s->start_to_goal) {
+        out->goal_tail = s->start_goal_tail;
+        return RunList_Push(out, stop);
+    }
 
     // 最初の直進の後の位置
     RunPos q = { s->start, s->start_heading, POS_CENTER, 0 };
@@ -537,14 +597,17 @@ static bool BuildRunInto(const TimeSolver *s, const RunProfile *prof, RunList *o
             RunCommand straight = { (uint8_t)((q.kind == POS_DIAG) ? RUN_DIAG : RUN_STRAIGHT), nx.halves };
             if (!RunList_Push(out, straight)) return false;
         }
-        if (nx.next_var == TIME_NEXT_STOP) return RunList_Push(out, stop);
+        if (nx.next_var == TIME_NEXT_STOP) {
+            out->goal_tail = nx.goal_tail;
+            return RunList_Push(out, stop);
+        }
         if (!StepForward(&q, nx.halves)) return false;
         var = nx.next_var;
     }
     return false;
 }
 
-// 指令の列を作り、旋回の速さを段ではなく連続で決め直して、スタートからゴールまでの時間を更新する。
+// 指令の列を作り、旋回の速さを段ではなく連続で決め直して、スタートからゴールまでの時間(規定の時間)を更新する。
 // 段は経路を選ぶための候補なので、経路が決まった後は刻みなしで最適にできる
 // (RunList_OptimizeTurnSpeeds。時間は必ず段のときと同じか短くなる)。
 // 決め直した速さで走れない・短くならない(丸めで逆になる)ときは、段の速さをそのまま使う。
@@ -558,7 +621,7 @@ static void FinishRun(TimeSolver *s, const RunProfile *prof) {
 
     float opt[RUN_LIST_MAX], total;
     if (!RunList_OptimizeTurnSpeeds(&s->run, prof, 0.0f, 0.0f, opt)) return;
-    if (!RunList_EstimateTimeSpeeds(&s->run, prof, 0.0f, 0.0f, opt, &total, NULL, NULL)) return;
+    if (!RunList_EstimateRace(&s->run, prof, opt, &total, NULL, NULL, NULL)) return;
     uint32_t t = SecondsToUs(total);
     if (t >= s->start_time_us) return;
     for (uint16_t i = 0; i < RUN_LIST_MAX; i++) s->run_v_turn[i] = opt[i];

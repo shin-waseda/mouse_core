@@ -6,6 +6,7 @@
 #include "params.h"
 #include "logic/command.h"
 #include "logic/maze/maze_types.h"
+#include "logic/maze/wall_map.h"
 
 // 最短走行の指令(走行パターン)と、その走行時間の見積もり。
 // 探索の指令(command.h の Action)は「隣の区画へ移る」単位だが、こちらは実際の動きの単位。
@@ -91,10 +92,29 @@ typedef struct {
 // 1区画ごとに曲がっても入る長さ + スタートとゴールの半区画 + 終端のSTOP
 #define RUN_LIST_MAX (MAZE_SIZE * MAZE_SIZE + 3)
 
+// ---- スタートとゴールの扱い(2026-12-16)----
+// 走行時間は規定どおり「スタートの区画を出てから、ゴールの区画に入るまで」で数える(規定の時間。RunList_EstimateRace)。
+// スタート: 機体はスタートの区画で後ろの壁に付けて置き、中心で止まらずにそのまま走る。置いた所から中心までの長さが
+//   start_mm で、最初の直進はその分長い(中心から数えた半区画の数はそのまま)。時間はスタートの区画の境目(中心から
+//   半区画)を越えてから数えるので、区画の中での加速は数えない。
+// ゴール: 最後の直進(STRAIGHT か DIAG)がゴールの区画に入る所(ゴールの境目)で時間を止める。その後は同じ向きのまま
+//   ゴールの区画の中を進んで止まる。止まる所は、まっすぐ入ったときはまっすぐ進めるゴールの区画のうち一番遠い区画の
+//   中心、斜めに入ったときは斜めのまま進めるゴールの区画どうしの境目のうち一番遠い所(どちらも壁がなく、ゴールの外に
+//   出ない所)。止まるまでの長さが長いほど、ゴールの境目を速く越えられる。
+//   最後の直進のうちゴールの境目より後ろの長さが goal_tail(半区画、DIAG なら斜めの区間の数)。
+//   今までの作り方(ゴールの区画の中心で止まる)なら goal_tail = 1。
 typedef struct {
     RunCommand items[RUN_LIST_MAX];
     uint16_t count;
+    float start_mm;    // 最初の指令(直進)の前に、止まった所から走る長さ[mm]。0 なら最初の指令の始め(中心)で止まっている
+    uint8_t goal_tail; // 最後の直進のうち、ゴールの境目より後ろの長さ。0 なら止まる所で時間を止める
 } RunList;
+
+// スタートの区画で置いた所から区画の中心までの長さ[mm](RunProfile.start_mm の既定値)。params.h で決めていればそれを使う。
+// 0 なら中心に置いたのと同じ(2026-12-16 より前の数え方)。
+#ifndef RUN_START_BACK_MM
+#define RUN_START_BACK_MM 0.0f
+#endif
 
 // 速度のパラメータ。RunProfile_Default() は params.h の RUN_* の値。
 // 旋回の速度・長さ・オフセットは [RunType] で引く(直進・STOPの欄は使わない)。
@@ -122,6 +142,8 @@ typedef struct {
     float turn_len[RUN_TYPE_COUNT];  // [mm] 旋回の経路の長さ(オフセットを含む)
     float turn_pre[RUN_TYPE_COUNT];  // [mm] 前オフセット
     float turn_post[RUN_TYPE_COUNT]; // [mm] 後オフセット
+    float start_mm;                  // [mm] スタートの区画で置いた所から中心までの長さ(RUN_START_BACK_MM)。
+                                     // スタートから作る列(TimeDijkstra・RunPath_FromRouteGoal)の start_mm になる
 } RunProfile;
 
 RunProfile RunProfile_Default(void);
@@ -242,7 +264,13 @@ bool RunProfile_LinkedStraightTime(const RunProfile *prof, float dist,
                                    float v_in, float off_in, float v_out, float off_out,
                                    float *time);
 
+// 長さ dist の直進を v_in で入って v_out で出る(RunProfile_StraightTime と同じ台形加速)とき、始めから x(0 ≤ x ≤ dist)
+// 進むまでの時間[s]を time へ書く。加速度が足りなければ false(time は「必要な加速度で一様に変える」とした値)。
+// スタートの区画の境目・ゴールの境目を越える時刻を求めるのに使う。
+bool RunProfile_StraightTimeTo(const RunProfile *prof, float dist, float v_in, float v_out, float x, float *time);
+
 // 指令の列の走行時間[s]を見積もる。スタートとゴールは速度0。
+// list->start_mm があれば、最初の指令(直進)はその分長い(止まった所から走り出す)。
 // 直進の入りと出の速度は、前後の旋回の速度(列の端なら0)。速度は直進の間だけで変える。
 // times が NULL でなければ、指令ごとの時間を times[i] に書く(STOPは0)。
 // 次のどちらかがあればfalseを返し、最初のものの指令の番号を bad_index に書く(NULL可)。
@@ -263,6 +291,14 @@ bool RunList_EstimateTimeEnds(const RunList *list, const RunProfile *prof, float
 // RunList_OptimizeTurnSpeeds で決めた速さで走る時間を数えるのに使う。
 bool RunList_EstimateTimeSpeeds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
                                 const float *v_turn, float *total, float *times, uint16_t *bad_index);
+
+// 規定の走行時間[s](スタートの区画を出てから、ゴールの区画に入るまで。上の「スタートとゴールの扱い」)を *race へ書く。
+// 列はスタートの区画(中心から list->start_mm 手前)で止まっている所から始まり、ゴールの中で止まるもの。
+// 始まりは最初の直進で中心から半区画進んだ所、終わりは最後の直進の終わりから list->goal_tail 手前。
+// 戻り値・total(止まるまでの時間)・times・bad_index は RunList_EstimateTimeSpeeds(v_start = v_end = 0)と同じ
+// (total・times・bad_index は NULL 可)。v_turn は NULL なら種類ごとの速さ。
+bool RunList_EstimateRace(const RunList *list, const RunProfile *prof, const float *v_turn, float *race,
+                          float *total, float *times, uint16_t *bad_index);
 
 // 指令の列の旋回の速さを、走行時間が最短になるように決めて v_turn(RUN_LIST_MAX 個)へ書く。
 // 各旋回の速さの上限は prof->v_turn[種類]で、前後の加減速が入りきる範囲で一番速くする。
@@ -308,6 +344,38 @@ bool RunPath_FromRouteEx(const CommandList *route, const RunProfile *prof, bool 
 bool RunPath_FromRouteOpt(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
                           float *v_turn, RunList *out);
 
+// 区画の経路が最後に入るゴールの区画で、止まるまでに使える長さ(RunPath_FromRouteGoal に渡す。RunGoal_ForRoute で作る)。
+typedef struct {
+    uint8_t straight;   // まっすぐ入ったときの、ゴールの境目から止まる所までの半区画の数(1 なら入った区画の中心で止まる)
+    uint8_t diag[2];    // 斜めに入ったとき(斜めの点のジグザグの続きの向き z が [0] は +1、[1] は −1)の、止まる所までの
+                        // 斜めの区間の数(0 ならその向きでは斜めのまま入らない)
+} RunGoal;
+
+// 区画 g に向き d で入る境目(ゴールの境目)から、まっすぐ進めるゴールの区画のうち一番遠い区画の中心までの半区画の数
+// (g から d へ、壁がなくゴールの区画が続く限り進む。g だけなら 1)。g がゴールでなければ 0。
+uint8_t RunGoal_StraightTail(const WallMap *map, WallView view, const MazePos *goals, uint8_t goal_count,
+                             MazePos g, Direction d);
+
+// 区画 g に向き d で入る境目を、ジグザグの続きの向き z(右 +1、左 −1)へ傾いて通る所(斜めの点)から、斜めのまま
+// 進めるゴールの区画どうしの境目のうち一番遠い所までの斜めの区間の数(次の区画がゴールでない・壁があるなら 0)。
+uint8_t RunGoal_DiagTail(const WallMap *map, WallView view, const MazePos *goals, uint8_t goal_count,
+                         MazePos g, Direction d, int z);
+
+// 区画の経路 route(start から向き heading で出発し、最初に入ったゴールの区画で終わる)の、ゴールでの RunGoal を作る。
+// 経路が空・ゴールで終わらないなら false。
+bool RunGoal_ForRoute(const CommandList *route, const WallMap *map, WallView view, const MazePos *goals,
+                      uint8_t goal_count, MazePos start, Direction heading, RunGoal *out);
+
+// RunPath_FromRouteOpt の、スタートとゴールを規定の時間で扱うもの(2026-12-16。上の「スタートとゴールの扱い」)。
+//   - 列の start_mm は prof->start_mm(スタートの区画で置いた所から、止まらずに走り出す)。
+//   - 最後の直進は goal->straight まで延ばして、ゴールの区画の中で一番遠い所で止まる。
+//   - 斜めのままゴールに入れる(ゴールの区画に入る斜めの点の向きの goal->diag が 1 以上のとき。斜めのまま止まる)。
+//   - 大回り・斜めを使うか・やめるかは、止まるまでの時間ではなく規定の時間(RunList_EstimateRace)で比べる
+//     (加速度が足りるかは止まるまでの列で見る)。
+// goal が NULL なら RunPath_FromRouteOpt と同じ(中心で止まって走り出し、ゴールの区画の中心で止まる。goal_tail = 1)。
+bool RunPath_FromRouteGoal(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
+                           const RunGoal *goal, float *v_turn, RunList *out);
+
 // 区画の経路を、曲がる区画の中心で止まって超信地旋回する指令の列にする(直進は中心から中心、STRAIGHT と PIVOT90 だけ)。
 // 最初の指令が直進でない・180°の向き変えがある・長すぎる場合はfalse。
 bool RunPath_FromRoutePivot(const CommandList *route, RunList *out);
@@ -317,8 +385,16 @@ bool RunType_IsPivot(RunType type);
 
 // RunPath_FromRoute の逆。最短走行の指令の列を区画の経路(探索の指令の列)に戻す。
 // 最初の指令はスタートの中心から始まるものとする。壁にぶつからないかを確かめるのに使う(斜めの指令も戻せる)。
+// 斜めのまま止まる列(ゴールに斜めに入ったもの)は、最後に入った区画で終わる経路になる。
 // 戻せない(半区画の数が合わない・長すぎる)ならfalse。
 bool RunList_ToRoute(const RunList *list, CommandList *out);
+
+// 列を start から向き heading で走り終えた所。*pos は止まった区画(斜めのまま止まったなら、最後に入った区画)、
+// *dir はその区画に入った向き、*diag_z は斜めのまま止まったならその斜めの点のジグザグの続きの向き(右 +1、左 −1。
+// 機体の向きは *dir から z の側へ 45°)、区画の中心で止まったなら 0。
+// 区画の中心でも斜めの点でもない所(境目)で終わる・迷路の外に出るなら false。
+bool RunList_EndPose(const RunList *list, MazePos start, Direction heading, MazePos *pos, Direction *dir,
+                     int *diag_z);
 
 // 指令の列を1行1指令でprintfする(デバッグ用)。
 void RunList_Print(const RunList *list);

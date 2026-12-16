@@ -33,6 +33,7 @@ RunProfile RunProfile_Default(void) {
     p.accel = RUN_ACCEL_MM_S2;
     p.decel = RUN_ACCEL_MM_S2;
     p.vmax  = RUN_VMAX_MM_S;
+    p.start_mm = RUN_START_BACK_MM;
     p.v_turn[RUN_SMALL90_R]  = RUN_V_SMALL90_MM_S;
     p.v_turn[RUN_SMALL90_L]  = RUN_V_SMALL90_MM_S;
     p.v_turn[RUN_LARGE90_R]  = RUN_V_LARGE90_MM_S;
@@ -402,6 +403,8 @@ const char *RunType_Name(RunType type) {
 
 void RunList_Clear(RunList *list) {
     list->count = 0;
+    list->start_mm = 0.0f;
+    list->goal_tail = 0;
 }
 
 bool RunList_Push(RunList *list, RunCommand cmd) {
@@ -438,6 +441,47 @@ bool RunProfile_StraightTime(const RunProfile *prof, float dist, float v_in, flo
     if (d_cruise < 0.0f) d_cruise = 0.0f; // 丸め誤差
 
     *time = (v_peak - v_in) / a + (v_peak - v_out) / d + d_cruise / v_peak;
+    return true;
+}
+
+bool RunProfile_StraightTimeTo(const RunProfile *prof, float dist, float v_in, float v_out, float x, float *time) {
+    const float a = prof->accel;
+    const float d = prof->decel;
+    *time = 0.0f;
+    if (dist <= 0.0f) return false;
+    if (x > dist) x = dist;
+    bool ok = !((v_out > v_in && v_out * v_out - v_in * v_in > 2.0f * a * dist) ||
+                (v_out < v_in && v_in * v_in - v_out * v_out > 2.0f * d * dist));
+    if (x <= 0.0f) return ok;
+    if (!ok) {
+        // 加速度が足りない: 必要な加速度で一様に変える(RunProfile_LinkedStraightTime と同じ)
+        float acc = (v_out * v_out - v_in * v_in) / (2.0f * dist);
+        float v2 = v_in * v_in + 2.0f * acc * x;
+        *time = (sqrtf((v2 > 0.0f) ? v2 : 0.0f) - v_in) / acc;
+        return false;
+    }
+
+    // RunProfile_StraightTime と同じ台形(加速 → 一定 → 減速)
+    float v_peak = sqrtf((2.0f * dist + v_in * v_in / a + v_out * v_out / d) / (1.0f / a + 1.0f / d));
+    if (v_peak > prof->vmax) v_peak = prof->vmax;
+    if (v_peak < v_in)  v_peak = v_in;
+    if (v_peak < v_out) v_peak = v_out;
+    float d_acc    = (v_peak * v_peak - v_in * v_in) / (2.0f * a);
+    float d_dec    = (v_peak * v_peak - v_out * v_out) / (2.0f * d);
+    float d_cruise = dist - d_acc - d_dec;
+    if (d_cruise < 0.0f) d_cruise = 0.0f;
+
+    if (x <= d_acc) {
+        *time = (sqrtf(v_in * v_in + 2.0f * a * x) - v_in) / a;
+    } else if (x <= d_acc + d_cruise) {
+        *time = (v_peak - v_in) / a + (x - d_acc) / v_peak;
+    } else {
+        // 減速の途中: 終わりから数える(止まる手前で v_peak² − 2d·y が丸めで残り、時間がずれるのを避ける)
+        float v_x = sqrtf(v_out * v_out + 2.0f * d * (dist - x));
+        if (v_x > v_peak) v_x = v_peak;
+        float total = (v_peak - v_in) / a + (v_peak - v_out) / d + d_cruise / v_peak; // RunProfile_StraightTime と同じ
+        *time = total - (v_x - v_out) / d;
+    }
     return true;
 }
 
@@ -509,6 +553,30 @@ bool RunList_EstimateTimeEnds(const RunList *list, const RunProfile *prof, float
     return RunList_EstimateTimeSpeeds(list, prof, v_start, v_end, NULL, total, times, bad_index);
 }
 
+// 直進の指令 i(STRAIGHT・DIAG)の長さと、入り・出の速度とオフセット(列の端は v_start / v_end)。
+// 最初の指令なら list->start_mm を足す(止まった所から走り出す)
+typedef struct {
+    float dist, v_in, off_in, v_out, off_out;
+    float unit; // 1単位(半区画か斜めの1区間)の長さ
+} StraightIo;
+
+static StraightIo StraightAt(const RunList *list, const RunProfile *prof, const float *v_turn, float v_start,
+                             float v_end, uint16_t i) {
+    const RunCommand *c = &list->items[i];
+    StraightIo s;
+    // 斜めの直進は1区間が 1区画/√2(最高速度・加速度は直進と同じ)
+    s.unit = (c->type == RUN_DIAG) ? DIAG_MM : SECTION_MM * 0.5f;
+    s.dist = (float)c->halves * s.unit;
+    if (i == 0) s.dist += list->start_mm;
+    // 列の端(先頭の前・STOP か終わり)は、v_start / v_end
+    bool last = (i + 1u >= list->count) || (list->items[i + 1u].type == RUN_STOP);
+    s.v_in  = (i == 0) ? v_start : BoundarySpeedAt(list, prof, v_turn, (int)i - 1);
+    s.v_out = last ? v_end : BoundarySpeedAt(list, prof, v_turn, (int)i + 1);
+    s.off_in  = (i > 0) ? TurnPost(list, prof, (int)i - 1) : 0.0f;
+    s.off_out = TurnPre(list, prof, (int)i + 1);
+    return s;
+}
+
 bool RunList_EstimateTimeSpeeds(const RunList *list, const RunProfile *prof, float v_start, float v_end,
                                 const float *v_turn, float *total, float *times, uint16_t *bad_index) {
     bool ok = true;
@@ -520,15 +588,8 @@ bool RunList_EstimateTimeSpeeds(const RunList *list, const RunProfile *prof, flo
         float dt = 0.0f;
 
         if (t == RUN_STRAIGHT || t == RUN_DIAG) {
-            // 斜めの直進は1区間が 1区画/√2(最高速度・加速度は直進と同じ)
-            float dist = (t == RUN_DIAG) ? (float)c->halves * DIAG_MM : (float)c->halves * SECTION_MM * 0.5f;
-            // 列の端(先頭の前・STOP か終わり)は、v_start / v_end
-            bool last = (i + 1u >= list->count) || (list->items[i + 1u].type == RUN_STOP);
-            float v_in  = (i == 0) ? v_start : BoundarySpeedAt(list, prof, v_turn, (int)i - 1);
-            float v_out = last ? v_end : BoundarySpeedAt(list, prof, v_turn, (int)i + 1);
-            float off_in  = (i > 0) ? TurnPost(list, prof, (int)i - 1) : 0.0f;
-            float off_out = TurnPre(list, prof, (int)i + 1);
-            if (!RunProfile_LinkedStraightTime(prof, dist, v_in, off_in, v_out, off_out, &dt)) {
+            StraightIo s = StraightAt(list, prof, v_turn, v_start, v_end, i);
+            if (!RunProfile_LinkedStraightTime(prof, s.dist, s.v_in, s.off_in, s.v_out, s.off_out, &dt)) {
                 if (ok && bad_index != NULL) *bad_index = i;
                 ok = false;
             }
@@ -554,6 +615,53 @@ bool RunList_EstimateTimeSpeeds(const RunList *list, const RunProfile *prof, flo
     }
 
     *total = sum;
+    return ok;
+}
+
+// 指令 i が直進(STRAIGHT・DIAG)ならtrue
+static bool IsStraightAt(const RunList *list, int i) {
+    if (i < 0 || i >= (int)list->count) return false;
+    RunType t = (RunType)list->items[i].type;
+    return t == RUN_STRAIGHT || t == RUN_DIAG;
+}
+
+bool RunList_EstimateRace(const RunList *list, const RunProfile *prof, const float *v_turn, float *race,
+                          float *total, float *times, uint16_t *bad_index) {
+    float sum;
+    bool ok = RunList_EstimateTimeSpeeds(list, prof, 0.0f, 0.0f, v_turn, &sum, times, bad_index);
+    if (total != NULL) *total = sum;
+
+    // 最初の直進(スタートの区画の境目を越える)と最後の直進(ゴールの境目を越える)だけ、越える所までの時間に置き換える
+    int first = (list->count > 0 && list->items[0].type == RUN_STRAIGHT) ? 0 : -1;
+    int last = -1;
+    for (int i = 0; i < (int)list->count; i++) {
+        if (list->items[i].type == RUN_STOP) break;
+        last = i;
+    }
+    if (!IsStraightAt(list, last)) last = -1;
+
+    float r = sum;
+    for (int pass = 0; pass < 2; pass++) {
+        int i = (pass == 0) ? first : last;
+        if (i < 0 || (pass == 1 && i == first)) continue; // 同じ直進なら1回で両方
+        StraightIo s = StraightAt(list, prof, v_turn, 0.0f, 0.0f, (uint16_t)i);
+        float full;
+        RunProfile_LinkedStraightTime(prof, s.dist, s.v_in, s.off_in, s.v_out, s.off_out, &full);
+        // 直進の中で数える範囲 [x0, x1](直進の始めから)
+        float x0 = (i == first) ? list->start_mm + SECTION_MM * 0.5f : 0.0f;
+        float x1 = (i == last) ? s.dist - (float)list->goal_tail * s.unit : s.dist;
+        if (x1 < 0.0f) x1 = 0.0f;
+        if (x0 > x1) x0 = x1;
+        float t0, t1;
+        RunProfile_StraightTimeTo(prof, s.dist, s.v_in, s.v_out, x0, &t0);
+        RunProfile_StraightTimeTo(prof, s.dist, s.v_in, s.v_out, x1, &t1);
+        float part = t1 - t0;
+        // 前の旋回の後オフセット(境目より前)は始めから数えるときだけ、次の旋回の前オフセットは終わりまで数えるときだけ
+        if (i != first && s.off_in > 0.0f && s.v_in > 0.0f) part += s.off_in / s.v_in;
+        if (i != last && s.off_out > 0.0f && s.v_out > 0.0f) part += s.off_out / s.v_out;
+        r += part - full;
+    }
+    *race = (r > 0.0f) ? r : 0.0f;
     return ok;
 }
 
@@ -599,6 +707,7 @@ bool RunList_OptimizeTurnSpeeds(const RunList *list, const RunProfile *prof, flo
             if (t == RUN_STRAIGHT) dist += (float)list->items[i].halves * SECTION_MM * 0.5f;
             else if (t == RUN_DIAG) dist += (float)list->items[i].halves * DIAG_MM;
         }
+        if (from == 0u && IsStraightAt(list, 0)) dist += list->start_mm; // 止まった所から走り出す分
         float off_in = (j == 0) ? 0.0f : prof->turn_post[list->items[s_spd_item[j - 1]].type];
         float off_out = (j == m) ? 0.0f : prof->turn_pre[list->items[s_spd_item[j]].type];
         s_spd_ext[j] = dist + off_in + off_out;
@@ -641,6 +750,10 @@ static bool     s_diag_off[RUN_LIST_MAX]; // 区画kから斜めに入らない(
 // 区画kに斜めの点から入ったとき、斜めのまま進んで出で境目に戻れるか。ジグザグの続きの向き z ごとに
 // bit0 が z = +1(右)、bit1 が z = −1(左)。DiagContinuable が後ろから埋める
 static uint8_t  s_dcont[RUN_LIST_MAX + 1];
+// 今作っている列のゴールでの止まり方と、スタートで置いた所(RunPath_FromRouteGoal。NULL なら中心で止まって走り出し、
+// ゴールの区画の中心で止まる)
+static const RunGoal *s_goal = NULL;
+static float s_start_mm = 0.0f;
 
 static uint8_t DiagBit(int z) {
     return (z > 0) ? 1u : 2u;
@@ -656,8 +769,14 @@ static int TurnAt(uint16_t k, uint16_t last) {
 //   ジグザグの続き: 区画 k を z へ抜け、次の区画に斜めの点から入る(続きは −z)
 //   V90: 区画 k をまっすぐ抜け(V90 は −z)、次の区画は −z へ曲がるジグザグの続き(V90 の連続で直線の通路を斜めに進むことはしない)
 //   柱を回る V90: 区画 k と次の区画を z へ抜け(V90 は z)、その次の区画に斜めの点から入る(続きは −z)
+// ゴールの区画(last + 1)に斜めの点から入ったときは、s_goal->diag が 1 以上なら斜めのまま進んで止まれる(2026-12-16)。
+// ゴールの区画の中の曲がり方は経路にないので、V90 の後の「次の区画は −z へ曲がる」はゴールの区画なら見ない。
 static void DiagContinuable(uint16_t last) {
     s_dcont[last + 1u] = 0;
+    if (s_goal != NULL) {
+        if (s_goal->diag[0] > 0u) s_dcont[last + 1u] |= DiagBit(1);
+        if (s_goal->diag[1] > 0u) s_dcont[last + 1u] |= DiagBit(-1);
+    }
     for (uint16_t k = last; k >= 1u; k--) {
         uint8_t m = 0;
         for (int z = 1; z >= -1; z -= 2) {
@@ -667,7 +786,7 @@ static void DiagContinuable(uint16_t last) {
             bool next2 = (k + 2u <= last + 1u) && (s_dcont[k + 2u] & DiagBit(-z)) != 0u;
             bool ok = (a == z && (b == 0 || b == z)) ||  // 出
                       (a == z && next) ||                // ジグザグの続き
-                      (a == 0 && b == -z && next) ||     // V90
+                      (a == 0 && (b == -z || k == last) && next) || // V90
                       (a == z && b == z && next2);       // 柱を回る V90
             if (ok) m |= DiagBit(z);
         }
@@ -692,15 +811,27 @@ static bool PushCmd(RunList *out, RunType type, uint8_t halves, uint16_t large_c
 
 // 区画 k に斜めの点から入った所(ジグザグの続きは z。s_dcont で続けられると分かっていること)から、
 // 出で境目に戻るまでを指令にする。戻った境目の区画を *k_end に書く。
+// ゴールの区画に斜めの点から入ったら、斜めのまま s_goal->diag の区間だけ進んで止まる(*in_goal を true にする)。
 // cell は斜めの区間の入りの区画(加速度が足りないときに、そこからの斜めをやめる)
-static bool BuildDiag(uint16_t k, int z, uint16_t last, uint16_t cell, RunList *out, uint16_t *k_end) {
-    while (k <= last) {
+static bool BuildDiag(uint16_t k, int z, uint16_t last, uint16_t cell, RunList *out, uint16_t *k_end,
+                      bool *in_goal) {
+    *in_goal = false;
+    while (k <= last + 1u) {
+        if (k == last + 1u) { // ゴールの区画に斜めの点から入った
+            uint8_t tail = (s_goal != NULL) ? s_goal->diag[(z > 0) ? 0 : 1] : 0u;
+            if (tail == 0u) return false; // s_dcont と合わない(起きないはず)
+            if (!PushCmd(out, RUN_DIAG, tail, cell)) return false;
+            out->goal_tail = tail;
+            *k_end = k;
+            *in_goal = true;
+            return true;
+        }
         int a = TurnAt(k, last);
         int b = TurnAt((uint16_t)(k + 1u), last);
         bool next = (s_dcont[k + 1u] & DiagBit(-z)) != 0u;
         if (a == z && next) { // ジグザグの続き(その先が V90 の場合も)。斜めのまま進める限り進む
             if (!PushCmd(out, RUN_DIAG, 1, cell)) return false;
-        } else if (a == 0 && b == -z && next) { // V90(ジグザグの続きと逆の向きへ)
+        } else if (a == 0 && (b == -z || k == last) && next) { // V90(ジグザグの続きと逆の向きへ)
             if (!PushCmd(out, (z > 0) ? RUN_DV90_L : RUN_DV90_R, 0, cell)) return false;
         } else if (a == z && b == z && (s_dcont[k + 2u] & DiagBit(-z)) != 0u) { // 柱を回る V90(ジグザグの続きの向きへ)
             if (!PushCmd(out, (z > 0) ? RUN_DV90P_R : RUN_DV90P_L, 0, cell)) return false;
@@ -744,6 +875,7 @@ static bool BuildRun(uint16_t last, bool use_large, bool use_diag, RunList *out)
     static const int8_t kPat90[3]  = { 0, 1, 0 };
 
     RunList_Clear(out);
+    out->start_mm = s_start_mm;
     if (!PushCmd(out, RUN_STRAIGHT, 1, 0)) return false; // スタートの中心 → 境目
 
     // at_center: 前の大回りが区画kの中心で終わっていて、そこにいる
@@ -759,7 +891,9 @@ static bool BuildRun(uint16_t last, bool use_large, bool use_diag, RunList *out)
             RunType entry = DiagEntry(k, last, &k_diag, &z);
             if (entry != RUN_STOP) {
                 if (!PushCmd(out, entry, 0, k)) return false;
-                if (!BuildDiag(k_diag, z, last, k, out, &k)) return false;
+                bool in_goal;
+                if (!BuildDiag(k_diag, z, last, k, out, &k, &in_goal)) return false;
+                if (in_goal) return PushCmd(out, RUN_STOP, 0, 0); // 斜めのままゴールに入って止まった
                 continue; // 出の後は区画 k の境目にいる
             }
         }
@@ -804,8 +938,10 @@ static bool BuildRun(uint16_t last, bool use_large, bool use_diag, RunList *out)
         }
     }
 
-    // 最後の境目 → ゴールの区画の中心で止まる
-    if (!PushCmd(out, RUN_STRAIGHT, 1, 0)) return false;
+    // 最後の境目(ゴールの境目) → ゴールの区画の中をまっすぐ進んで、一番遠い区画の中心で止まる
+    uint8_t tail = (s_goal != NULL && s_goal->straight > 0u) ? s_goal->straight : 1u;
+    if (!PushCmd(out, RUN_STRAIGHT, tail, 0)) return false;
+    out->goal_tail = tail;
     return PushCmd(out, RUN_STOP, 0, 0);
 }
 
@@ -829,6 +965,13 @@ static bool Demote(const RunList *list, int i) {
     return false;
 }
 
+// 列の比べる時間(s_goal があれば規定の時間、なければ止まるまでの時間)を *t へ書き、加速度が足りるかを返す
+static bool EstimateObjective(const RunList *list, const RunProfile *prof, const float *v_turn, float *t,
+                              uint16_t *bad) {
+    if (s_goal != NULL) return RunList_EstimateRace(list, prof, v_turn, t, NULL, NULL, bad);
+    return RunList_EstimateTimeSpeeds(list, prof, 0.0f, 0.0f, v_turn, t, NULL, bad);
+}
+
 // s_limit・s_diag_off に従って指令の列を作り、加速度が足りない直進があれば、隣の大回り・斜めを下げて作り直す
 // (1回で1つの区画の制限が1段下がるので、3 × 区画数 回で必ず終わる)。小回りでも足りなければ、そのまま返す。
 // 見積もりの時間を *total に、加速度が足りたかを *feasible に書く。作れなければ false
@@ -841,7 +984,7 @@ static bool BuildFeasible(uint16_t last, bool use_large, bool use_diag, const Ru
         uint16_t bad;
         if (v_turn != NULL) {
             bool opt = RunList_OptimizeTurnSpeeds(out, prof, 0.0f, 0.0f, v_turn);
-            *feasible = RunList_EstimateTimeSpeeds(out, prof, 0.0f, 0.0f, v_turn, total, NULL, &bad);
+            *feasible = EstimateObjective(out, prof, v_turn, total, &bad);
             if (!opt) {
                 // 速さが0まで落ちる旋回がある(遅くしても入りきらない)。その旋回を下げる
                 *feasible = false;
@@ -854,7 +997,7 @@ static bool BuildFeasible(uint16_t last, bool use_large, bool use_diag, const Ru
                 }
             }
         } else {
-            *feasible = RunList_EstimateTime(out, prof, total, NULL, &bad);
+            *feasible = EstimateObjective(out, prof, NULL, total, &bad);
         }
         if (*feasible) return true;
         // 直進なら前後の旋回、旋回(速度の違う旋回が直接つながる)ならその旋回と1つ前
@@ -932,6 +1075,13 @@ bool RunPath_FromRouteEx(const CommandList *route, const RunProfile *prof, bool 
 
 bool RunPath_FromRouteOpt(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
                           float *v_turn, RunList *out) {
+    return RunPath_FromRouteGoal(route, prof, use_large, use_diag, NULL, v_turn, out);
+}
+
+bool RunPath_FromRouteGoal(const CommandList *route, const RunProfile *prof, bool use_large, bool use_diag,
+                           const RunGoal *goal, float *v_turn, RunList *out) {
+    s_goal = goal;
+    s_start_mm = (goal != NULL) ? prof->start_mm : 0.0f;
     // 1区画ずつの曲がり方に展開する。moves[0]はスタートから出るときの向き変え。
     uint16_t moves = 0;
     for (uint16_t i = 0; i < route->count; i++) {
@@ -971,7 +1121,7 @@ bool RunPath_FromRouteOpt(const CommandList *route, const RunProfile *prof, bool
     bool f_alt;
     if (!SearchRun(last, moves, use_large, use_diag, prof, NULL, &alt, &t_alt, &f_alt)) return true;
     bool opt_alt = RunList_OptimizeTurnSpeeds(&alt, prof, 0.0f, 0.0f, alt_v);
-    f_alt = RunList_EstimateTimeSpeeds(&alt, prof, 0.0f, 0.0f, alt_v, &t_alt, NULL, NULL) && opt_alt;
+    f_alt = EstimateObjective(&alt, prof, alt_v, &t_alt, NULL) && opt_alt;
     if ((f_alt && !feasible) || (f_alt == feasible && t_alt < total - 1e-6f)) {
         *out = alt;
         memcpy(v_turn, alt_v, sizeof(alt_v));
@@ -997,6 +1147,7 @@ bool RunPath_FromRoutePivot(const CommandList *route, RunList *out) {
             if (!RunList_Push(out, straight)) return false;
         }
     }
+    out->goal_tail = (out->count > 0u) ? 1u : 0u; // ゴールの区画の中心で止まる(境目は半区画手前)
     RunCommand stop = { RUN_STOP, 0 };
     return RunList_Push(out, stop);
 }
@@ -1059,10 +1210,120 @@ bool RunList_ToRoute(const RunList *list, CommandList *out) {
             at_center = large;
         }
     }
-    if (diag || !at_center) return false; // 区画の中心で止まっていない
+    // 区画の中心か、斜めの点(斜めのままゴールに入って止まった。最後に入った区画で終わる)で止まる
+    if (!diag && !at_center) return false;
 
     Action stop = { ACTION_STOP, 0 };
     return CommandList_Push(out, stop, false);
+}
+
+bool RunList_EndPose(const RunList *list, MazePos start, Direction heading, MazePos *pos, Direction *dir,
+                     int *diag_z) {
+    MazePos p = start;
+    Direction d = heading;
+    bool at_center = true; // 区画の中心にいる(でなければ境目か斜めの点)
+    bool diag = false;     // 斜めの点にいる(d はその点で入った区画の向き、z はジグザグの続きの向き)
+    int z = 0;
+    for (uint16_t i = 0; i < list->count; i++) {
+        const RunCommand *c = &list->items[i];
+        RunType t = (RunType)c->type;
+        if (t == RUN_STOP) break;
+        if (t == RUN_STRAIGHT) {
+            if (diag) return false;
+            for (uint8_t h = 0; h < c->halves; h++) {
+                if (at_center && !MazePos_Step(p, d, &p)) return false; // 中心 → 次の区画に入る境目
+                at_center = !at_center;
+            }
+        } else if (t == RUN_DIAG) {
+            if (!diag) return false;
+            for (uint8_t h = 0; h < c->halves; h++) { // 入った区画を z へ抜けて、次の区画に入る
+                Direction nd = Dir_Turn(d, z);
+                if (!MazePos_Step(p, nd, &p)) return false;
+                d = nd;
+                z = -z;
+            }
+        } else if (RunType_IsPivot(t)) {
+            if (diag || !at_center) return false;
+            d = Dir_Turn(d, RunType_QuarterTurns(t));
+        } else if (RunType_IsTurn(t)) {
+            if (RunType_StartsDiag(t) != diag) return false;
+            bool large = RunType_IsLarge(t);
+            if (!diag && at_center != large) return false;
+            Direction moves[RUN_TURN_MOVES_MAX];
+            uint8_t n = RunType_TurnMoves(t, d, moves);
+            if (large) n--; // 最後の区画の中心で終わる
+            for (uint8_t k = 0; k < n; k++) {
+                if (!MazePos_Step(p, moves[k], &p)) return false;
+            }
+            d = moves[n - 1u];
+            diag = RunType_EndsDiag(t);
+            z = diag ? RunType_DiagNextTurn(t) : 0;
+            at_center = large;
+        }
+    }
+    if (!diag && !at_center) return false;
+    *pos = p;
+    *dir = d;
+    *diag_z = diag ? z : 0;
+    return true;
+}
+
+// ---- ゴールでの止まり方 ----
+
+#define RUN_GOAL_TAIL_MAX 63u // 止まるまでの長さの上限(半区画・斜めの区間。直進の halves に足しても溢れない値)
+
+uint8_t RunGoal_StraightTail(const WallMap *map, WallView view, const MazePos *goals, uint8_t goal_count,
+                             MazePos g, Direction d) {
+    if (!MazePos_InList(g, goals, goal_count)) return 0;
+    uint8_t halves = 1; // g の中心まで
+    MazePos next;
+    while (halves + 2u <= RUN_GOAL_TAIL_MAX && !WallMap_HasWall(map, g, d, view) && MazePos_Step(g, d, &next) &&
+           MazePos_InList(next, goals, goal_count)) {
+        halves = (uint8_t)(halves + 2u); // 次の区画の中心まで
+        g = next;
+    }
+    return halves;
+}
+
+uint8_t RunGoal_DiagTail(const WallMap *map, WallView view, const MazePos *goals, uint8_t goal_count,
+                         MazePos g, Direction d, int z) {
+    if (!MazePos_InList(g, goals, goal_count)) return 0;
+    uint8_t n = 0;
+    MazePos next;
+    while (n < RUN_GOAL_TAIL_MAX) {
+        Direction nd = Dir_Turn(d, z); // 入った区画を z へ抜けて、次の区画との境目の斜めの点へ
+        if (WallMap_HasWall(map, g, nd, view) || !MazePos_Step(g, nd, &next) ||
+            !MazePos_InList(next, goals, goal_count)) {
+            break;
+        }
+        n++;
+        g = next;
+        d = nd;
+        z = -z;
+    }
+    return n;
+}
+
+bool RunGoal_ForRoute(const CommandList *route, const WallMap *map, WallView view, const MazePos *goals,
+                      uint8_t goal_count, MazePos start, Direction heading, RunGoal *out) {
+    MazePos p = start;
+    Direction d = heading;
+    uint16_t moved = 0;
+    for (uint16_t i = 0; i < route->count; i++) {
+        const Action *a = &route->items[i];
+        if (a->type == ACTION_STOP) break;
+        d = Dir_Turn(d, Action_QuarterTurns((ActionType)a->type));
+        uint16_t n = (a->type == ACTION_FORWARD) ? a->cells : 1;
+        for (uint16_t j = 0; j < n; j++) {
+            if (!MazePos_Step(p, d, &p)) return false;
+            moved++;
+        }
+    }
+    if (moved == 0 || !MazePos_InList(p, goals, goal_count)) return false;
+    out->straight = RunGoal_StraightTail(map, view, goals, goal_count, p, d);
+    out->diag[0] = RunGoal_DiagTail(map, view, goals, goal_count, p, d, 1);
+    out->diag[1] = RunGoal_DiagTail(map, view, goals, goal_count, p, d, -1);
+    return true;
 }
 
 void RunList_Print(const RunList *list) {

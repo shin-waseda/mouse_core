@@ -24,5 +24,5 @@ Src/logic/   ソース
 - ロジック層は `global.h` と `params.h` だけを include してよい(ロジック層の中どうしは自由)．HAL や interface 層，app 層は include しない．
 - `global.h` と `params.h` は各機体のリポジトリに置く．params.h にはロジック層が使う名前をすべて定義する(値は機体ごと)．
 - 機体ごとに変わる値は params.h に置き，ここに直接書かない．
-- 既定値を持たせて params.h で上書きできる名前もある(`MAZE_COST_BITS`，`TIME_SPEED_LEVELS`・`TIME_SPEED_LEVEL_LO`，`FAST_DIAG_FOLLOW_SMALL`)．
+- 既定値を持たせて params.h で上書きできる名前もある(`MAZE_COST_BITS`，`TIME_SPEED_LEVELS`・`TIME_SPEED_LEVEL_LO`，`FAST_DIAG_FOLLOW_SMALL`，`RUN_START_BACK_MM`)．
 - ここを変えたら，両方の機体でビルドを確かめる．

@@ -24,12 +24,16 @@
 //   直進は台形加速で前の旋回の速度 → 次の旋回の速度(隣の旋回のオフセットと一緒に加減速する。
 //   RunProfile_LinkedStraightTime)。h = 0 は旋回どうしが直接つながる場合で、
 //   前後のオフセットの中で速度を変えられるときだけ使える。直進の後は必ず旋回(かゴール)。
-// スタートは区画の中心で静止、ゴールは最初に入ったゴールの区画の中心で静止(斜めのままゴールには入らない)。
-// 直進や旋回がゴールの区画を通り抜けることはしない。
+// 時間は規定の時間(スタートの区画を出てから、ゴールの区画に入るまで。run_path.h の「スタートとゴールの扱い」。2026-12-16)。
+// スタートは区画の中心から prof->start_mm 手前で静止(中心では止まらない)。時間はスタートの区画の境目を越えてから数える。
+// ゴールは、最後の直進(直交か斜め)がゴールの区画に入る所(ゴールの境目)で時間を止め、そのまま同じ向きでゴールの区画の
+// 中を進めるだけ進んで止まる(まっすぐなら一番遠い区画の中心、斜めなら斜めのまま一番遠いゴールの区画どうしの境目)。
+// 斜めのままゴールに入れる。ゴールの境目より前の直進や旋回がゴールの区画を通ることはしない。
+// それより前(2026-12-16 まで)は、区画の中心で静止して出て、最初に入ったゴールの区画の中心で静止するまでの時間だった。
 //
 // ゴール側から逆向きに広げるので、全てのノードについて「そこからゴールまでの時間」が求まる。
-// 作業領域(ヒープ・直進の時間の表)も TimeSolver の中に持つ(TIME_SPEED_LEVELS = 4 で約 0.92MB、
-// 1 なら約 175KB。maze_sim だけで使う)。
+// 作業領域(ヒープ・直進の時間の表)も TimeSolver の中に持つ(TIME_SPEED_LEVELS = 4 で約 0.97MB、
+// 1 なら約 185KB。maze_sim だけで使う)。
 //
 // 経路が決まったら、最後に RunList_OptimizeTurnSpeeds で旋回の速さを段ではなく連続で決め直す
 // (段は経路を選ぶための候補で、決まった経路の上では刻みなしで最適にできる)。
@@ -102,6 +106,7 @@ typedef struct {
     uint8_t type;     // 旋回の RunType。0xFFなら次がない(行けない)
     uint8_t halves;   // 旋回の後の直進の長さ(半区画、斜めの点で終わる旋回なら斜めの区間の数。0なら次の旋回へ直接つながる)
     uint8_t next_var; // 直進の後に始める旋回の変種(種類 × 段数 + 段)。TIME_NEXT_STOP ならゴールで止まる
+    uint8_t goal_tail; // next_var が TIME_NEXT_STOP のとき、直進のうちゴールの境目より後ろの長さ(RunList.goal_tail)
 } TimeNext;
 
 typedef struct {
@@ -111,10 +116,11 @@ typedef struct {
     // スタートから最初の指令(中心から北の境目へ出る直進)の選び方
     MazePos start;
     Direction start_heading;
-    uint32_t start_time_us; // スタートからゴールまでの時間[µs](行けなければTIME_INF)
+    uint32_t start_time_us; // スタートからゴールまでの規定の時間[µs](行けなければTIME_INF)
     uint8_t start_halves;   // 最初の直進の長さ(半区画単位)
     uint8_t start_var;      // 最初の直進の後の旋回の変種
     bool start_to_goal;     // 最初の直進でそのままゴールに着く
+    uint8_t start_goal_tail; // そのとき、最初の直進のうちゴールの境目より後ろの長さ
 
     // ---- 結果(TimeDijkstra_Compute* が組み立てる) ----
     RunList run;                    // スタートからゴールまでの指令の列(最後は RUN_STOP)
@@ -143,7 +149,7 @@ void TimeDijkstra_ComputeEx(TimeSolver *s, const WallMap *map, WallView view, co
                             const MazePos *goals, uint8_t goal_count,
                             MazePos start, Direction heading, bool use_diag);
 
-// スタートからゴールまでの時間[µs](行けない・指令の列が長すぎて作れない場合はTIME_INF)。
+// スタートからゴールまでの規定の時間[µs](RunList_EstimateRace。行けない・指令の列が長すぎて作れない場合はTIME_INF)。
 // 旋回の速さを連続で決め直した後の時間(TimeDijkstra_RunSpeeds の速さで走ったときの時間)。
 uint32_t TimeDijkstra_StartTime(const TimeSolver *s);
 
