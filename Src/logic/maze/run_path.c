@@ -1377,6 +1377,11 @@ void RunList_Print(const RunList *list) {
 }
 
 bool RunPath_FromKnownRun(const Direction *moves, uint16_t m, const RunProfile *prof, bool use_large, RunList *out) {
+    return RunPath_FromKnownRunEx(moves, m, prof, use_large, false, out);
+}
+
+bool RunPath_FromKnownRunEx(const Direction *moves, uint16_t m, const RunProfile *prof, bool use_large, bool use_diag,
+                            RunList *out) {
     static CommandList route;
     CommandList_Clear(&route);
     bool ok = CommandList_Push(&route, Action_Move(0), true) && // P → C0
@@ -1386,7 +1391,7 @@ bool RunPath_FromKnownRun(const Direction *moves, uint16_t m, const RunProfile *
     }
     Action stop = { ACTION_STOP, 0 };
     if (!ok || !CommandList_Push(&route, stop, false)) return false;
-    if (!RunPath_FromRoute(&route, prof, use_large, out)) return false;
+    if (!RunPath_FromRouteEx(&route, prof, use_large, use_diag, out)) return false;
     int last = -1;
     for (int i = 0; i < (int)out->count; i++) {
         if (out->items[i].type == RUN_STOP) break;

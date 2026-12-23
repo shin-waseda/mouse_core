@@ -198,6 +198,11 @@ RunProfile RunProfile_ForSpeedsLarge(float vmax, float accel, float small_v, flo
 // 最後の直進を半区画短くして、終わりの区画の真ん中ではなく入口の境界で終わるようにする(先頭の半区画 P → C0 は走り済み)。
 // 作れなければ false(最後が直進でない、直進が短すぎるなど)。
 bool RunPath_FromKnownRun(const Direction *moves, uint16_t m, const RunProfile *prof, bool use_large, RunList *out);
+// RunPath_FromKnownRun と同じだが、斜め(use_diag)も使う(2026-12-24。宵桜)。最後は今までどおり 2 半区画以上の直進で終わること
+// (でなければ false。呼ぶ側は斜めなしで作り直す)。DV90 を外側の壁で選ぶときは、先に RunPath_SetDiagMap に
+// 区間の始まり(C0 の 1 つ手前の区画 P と、C0 に入る向き)を渡しておく
+bool RunPath_FromKnownRunEx(const Direction *moves, uint16_t m, const RunProfile *prof, bool use_large, bool use_diag,
+                            RunList *out);
 
 // 旋回ならtrue(斜めの旋回を含む。直進・斜めの直進・STOPはfalse)
 bool RunType_IsTurn(RunType type);
