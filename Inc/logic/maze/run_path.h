@@ -166,6 +166,20 @@ typedef struct {
 #define FAST_DIAG_FOLLOW_SMALL 1
 #endif
 
+// 斜めの経路で DV90(1 区画をまっすぐ抜ける区画で向きを 90° 変える V90。角はその区画の出ない側の境目で、曲がりの外側に
+// 壁の位置が来る)を使うか(2026-12-23。宵桜で足した)。0 にすると、その所では斜めを 45°・135° の出で終えて入り直す。
+// 柱を回る V90(DV90P)はこの値によらず使う。既定は 1(今までどおり)。宵桜(ハーフ、機体の長さ 70 mm)は外側に壁があると
+// 半径をどう選んでも鼻先が壁に当たる(half_1 の dev_log 2026-12-23 第239回)ので 0 にする。
+#ifndef FAST_DIAG_USE_DV90
+#define FAST_DIAG_USE_DV90 1
+#endif
+
+// FAST_DIAG_USE_DV90 が 0 のとき、DV90 の外側(角のある境目)に壁が無いと分かっている所だけは DV90 を使う(2026-12-23。宵桜)。
+// そのための地図を渡す(次の RunPath_FromRouteGoal などから使う)。map が NULL なら DV90 は使わない(今まで 0 のときと同じ)。
+// view は経路を作った地図の読み方(最短走行は WALL_VIEW_KNOWN: 分かっていない壁は「ある」とみなすので DV90 にしない)。
+// start / heading は経路の始まり(RunPath_FromRouteGoal の route の始まりの区画と向き)。
+void RunPath_SetDiagMap(const WallMap *map, WallView view, MazePos start, Direction heading);
+
 // 直進の最高速度 vmax・加速度 accel・小回りの速さ small_v で走るときの、旋回の動き(turns[RunType]、右と左に同じ値)と、
 // それを使う RunProfile を作る。小回りは探索と同じ形(SLALOM_*)を small_v にして、前後のオフセットはスラロームのずれの
 // モデル(Slalom_SmallTurnOffsets)で計算する。大回り 90°・180° は FAST_LARGE* の速さと形(+ *_ADJ)。

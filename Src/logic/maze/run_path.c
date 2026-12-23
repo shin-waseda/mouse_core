@@ -754,6 +754,29 @@ static uint8_t  s_dcont[RUN_LIST_MAX + 1];
 // ゴールの区画の中心で止まる)
 static const RunGoal *s_goal = NULL;
 static float s_start_mm = 0.0f;
+// DV90 を外側に壁が無い所だけ使うための地図(RunPath_SetDiagMap。FAST_DIAG_USE_DV90 が 0 のとき)と、区画 k の位置・入る向き
+static const WallMap *s_dmap = NULL;
+static WallView s_dview = WALL_VIEW_KNOWN;
+static MazePos s_dstart;
+static Direction s_dheading = DIR_NORTH;
+static MazePos s_kpos[RUN_LIST_MAX];
+static uint8_t s_kdir[RUN_LIST_MAX];
+
+void RunPath_SetDiagMap(const WallMap *map, WallView view, MazePos start, Direction heading) {
+    s_dmap = map;
+    s_dview = view;
+    s_dstart = start;
+    s_dheading = heading;
+}
+
+// 区画 k に斜めの点から入り(ジグザグの続きは z)、区画 k をまっすぐ抜けて V90(DV90)にしてよいか。
+// 曲がりは −z の向き(z > 0 なら左)で、角は区画 k の z の側(曲がりの外側)の境目
+static bool DV90Ok(uint16_t k, int z) {
+    if (FAST_DIAG_USE_DV90) return true;
+    if (s_dmap == NULL) return false;
+    Direction outer = Dir_Turn((Direction)s_kdir[k], z);
+    return !WallMap_HasWall(s_dmap, s_kpos[k], outer, s_dview);
+}
 
 static uint8_t DiagBit(int z) {
     return (z > 0) ? 1u : 2u;
@@ -786,7 +809,7 @@ static void DiagContinuable(uint16_t last) {
             bool next2 = (k + 2u <= last + 1u) && (s_dcont[k + 2u] & DiagBit(-z)) != 0u;
             bool ok = (a == z && (b == 0 || b == z)) ||  // 出
                       (a == z && next) ||                // ジグザグの続き
-                      (a == 0 && (b == -z || k == last) && next) || // V90
+                      (a == 0 && (b == -z || k == last) && next && DV90Ok(k, z)) || // V90(DV90)
                       (a == z && b == z && next2);       // 柱を回る V90
             if (ok) m |= DiagBit(z);
         }
@@ -831,7 +854,7 @@ static bool BuildDiag(uint16_t k, int z, uint16_t last, uint16_t cell, RunList *
         bool next = (s_dcont[k + 1u] & DiagBit(-z)) != 0u;
         if (a == z && next) { // ジグザグの続き(その先が V90 の場合も)。斜めのまま進める限り進む
             if (!PushCmd(out, RUN_DIAG, 1, cell)) return false;
-        } else if (a == 0 && (b == -z || k == last) && next) { // V90(ジグザグの続きと逆の向きへ)
+        } else if (a == 0 && (b == -z || k == last) && next && DV90Ok(k, z)) { // V90(ジグザグの続きと逆の向きへ)
             if (!PushCmd(out, (z > 0) ? RUN_DV90_L : RUN_DV90_R, 0, cell)) return false;
         } else if (a == z && b == z && (s_dcont[k + 2u] & DiagBit(-z)) != 0u) { // 柱を回る V90(ジグザグの続きの向きへ)
             if (!PushCmd(out, (z > 0) ? RUN_DV90P_R : RUN_DV90P_L, 0, cell)) return false;
@@ -1102,6 +1125,19 @@ bool RunPath_FromRouteGoal(const CommandList *route, const RunProfile *prof, boo
         return RunList_Push(out, stop);
     }
     if (s_turn[0] != 0) return false; // スタートの中心では曲がれない(その場旋回になる)
+    // 区画 k の位置と入る向き(DV90Ok で外側の壁を見る。地図を渡されたときだけ)
+    if (s_dmap != NULL) {
+        MazePos p = s_dstart;
+        Direction d = s_dheading;
+        for (uint16_t k = 0; k <= moves && k < RUN_LIST_MAX; k++) {
+            s_kpos[k] = p;
+            s_kdir[k] = (uint8_t)d;
+            if (k < moves) {
+                d = Dir_Turn(d, s_turn[k]);
+                (void)MazePos_Step(p, d, &p);
+            }
+        }
+    }
 
     // s_turn[k] (k = 1 .. moves-1) が区画kでの曲がり方。区画movesがゴール。
     uint16_t last = (uint16_t)(moves - 1);
